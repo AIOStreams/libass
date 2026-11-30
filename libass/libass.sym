@@ -49,3 +49,4 @@ ass_malloc
 ass_free
 ass_prune_events
 ass_configure_prune
+ass_track_events_modified

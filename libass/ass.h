@@ -781,6 +781,20 @@ void ass_configure_prune(ASS_Track *track, long long delay);
 void ass_flush_events(ASS_Track *track);
 
 /**
+ * \brief Tell libass that events were changed in place.
+ * \param track track
+ * \param first_eid the lowest id among the changed events
+ *
+ * ass_render_frame() keeps the times of the events it has seen. Events added,
+ * freed or pruned through this API are followed without this call. It is for
+ * clients that, against the note in ass_types.h, give an event already
+ * rendered a new Start or Duration, or move events to other ids themselves.
+ * LIBASS_HAS_TRACK_EVENTS_MODIFIED says the function exists.
+ */
+#define LIBASS_HAS_TRACK_EVENTS_MODIFIED 1
+void ass_track_events_modified(ASS_Track *track, int first_eid);
+
+/**
  * \brief Read subtitles from file.
  * \param library library handle
  * \param fname file name

@@ -71,12 +71,6 @@ void ass_free_track(ASS_Track *track)
     if (!track)
         return;
 
-    if (track->parser_priv) {
-        free(track->parser_priv->read_order_bitmap);
-        free(track->parser_priv->fontname);
-        free(track->parser_priv->fontdata);
-        free(track->parser_priv);
-    }
     free(track->style_format);
     free(track->event_format);
     free(track->Language);
@@ -90,6 +84,14 @@ void ass_free_track(ASS_Track *track)
             ass_free_event(track, i);
     }
     free(track->events);
+    if (track->parser_priv) {
+        free(track->parser_priv->read_order_bitmap);
+        free(track->parser_priv->fontname);
+        free(track->parser_priv->fontdata);
+        free(track->parser_priv->block_start);
+        free(track->parser_priv->block_end);
+        free(track->parser_priv);
+    }
     free(track->name);
     free(track);
 }
@@ -137,6 +139,7 @@ int ass_alloc_event(ASS_Track *track)
 
     eid = track->n_events++;
     memset(track->events + eid, 0, sizeof(ASS_Event));
+    ass_track_events_modified(track, eid);
     return eid;
 }
 
@@ -148,6 +151,50 @@ void ass_free_event(ASS_Track *track, int eid)
     free(event->Effect);
     free(event->Text);
     free(event->render_priv);
+    // What follows a freed event may be moved down over it.
+    ass_track_events_modified(track, eid);
+}
+
+void ass_track_events_modified(ASS_Track *track, int first_eid)
+{
+    ASS_ParserPriv *priv = track->parser_priv;
+    if (priv && first_eid < priv->n_spanned)
+        priv->n_spanned = FFMAX(first_eid, 0);
+}
+
+/**
+ * \brief Bring the blocks' spans up to the track's events
+ * \return false without memory for them
+ */
+bool ass_track_span_events(ASS_Track *track)
+{
+    ASS_ParserPriv *priv = track->parser_priv;
+    if (priv->n_spanned == track->n_events)
+        return true;
+
+    int n_blocks = (track->n_events + EVENT_BLOCK - 1) / EVENT_BLOCK;
+    if (n_blocks > priv->max_blocks) {
+        int max_blocks = FFMAX(2 * priv->max_blocks, n_blocks);
+        if (!ASS_REALLOC_ARRAY(priv->block_start, max_blocks) ||
+                !ASS_REALLOC_ARRAY(priv->block_end, max_blocks))
+            return false;
+        priv->max_blocks = max_blocks;
+    }
+
+    for (int block = priv->n_spanned / EVENT_BLOCK; block < n_blocks; block++) {
+        const ASS_Event *event = track->events + block * EVENT_BLOCK;
+        const ASS_Event *end = track->events +
+            FFMIN((block + 1) * EVENT_BLOCK, track->n_events);
+        long long start = LLONG_MAX, stop = LLONG_MIN;
+        for (; event < end; event++) {
+            start = FFMIN(start, event->Start);
+            stop = FFMAX(stop, event->Start + event->Duration);
+        }
+        priv->block_start[block] = start;
+        priv->block_end[block] = stop;
+    }
+    priv->n_spanned = track->n_events;
+    return true;
 }
 
 void ass_free_style(ASS_Track *track, int sid)

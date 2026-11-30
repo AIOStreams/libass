@@ -68,6 +68,15 @@ struct parser_priv {
 
     long long prune_delay;
     long long prune_next_ts;
+
+    // The earliest Start and the latest end in each EVENT_BLOCK events, for the
+    // first n_spanned of them: a frame passes over the blocks it falls outside.
+    long long *block_start, *block_end;
+    int n_spanned, max_blocks;
 };
+
+#define EVENT_BLOCK 64
+
+bool ass_track_span_events(ASS_Track *track);
 
 #endif /* LIBASS_PRIV_H */

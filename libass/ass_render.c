@@ -3634,17 +3634,25 @@ ASS_Image *ass_render_frame(ASS_Renderer *priv, ASS_Track *track,
 
     // render events separately
     int cnt = 0;
-    for (int i = 0; i < track->n_events; i++) {
-        ASS_Event *event = track->events + i;
-        if ((event->Start <= now)
-            && (now < (event->Start + event->Duration))) {
-            if (cnt >= priv->eimg_size) {
-                priv->eimg_size += 100;
-                priv->eimg =
-                    realloc(priv->eimg,
-                            priv->eimg_size * sizeof(EventImages));
+    const ASS_ParserPriv *parser = track->parser_priv;
+    bool spanned = ass_track_span_events(track);
+    for (int first = 0; first < track->n_events; first += EVENT_BLOCK) {
+        int block = first / EVENT_BLOCK;
+        if (spanned && (now < parser->block_start[block] || now >= parser->block_end[block]))
+            continue;
+        int end = FFMIN(first + EVENT_BLOCK, track->n_events);
+        for (int i = first; i < end; i++) {
+            ASS_Event *event = track->events + i;
+            if ((event->Start <= now)
+                && (now < (event->Start + event->Duration))) {
+                if (cnt >= priv->eimg_size) {
+                    priv->eimg_size += 100;
+                    priv->eimg =
+                        realloc(priv->eimg,
+                                priv->eimg_size * sizeof(EventImages));
+                }
+                priv->eimg[cnt++] = (EventImages) { .event = event };
             }
-            priv->eimg[cnt++] = (EventImages) { .event = event };
         }
     }
 
