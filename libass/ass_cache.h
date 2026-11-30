@@ -63,6 +63,14 @@ typedef struct {
     int asc, desc;  // ascender/descender
 } OutlineHashValue;
 
+// a block's override tags parsed out of its text, see ass_parse.c
+typedef struct {
+    struct parsed_tag *tags;
+    struct tag_arg *args;
+    uint32_t n_tags;    // the block's own, first; the rest belong to its \t tags
+    bool ok;
+} ParsedTags;
+
 // Create definitions for bitmap, outline and composite hash keys
 #define CREATE_STRUCT_DEFINITIONS
 #include "ass_cache_template.h"
@@ -155,5 +163,6 @@ Cache *ass_shape_cache_create(void);
 Cache *ass_bitmap_cache_create(void);
 Cache *ass_composite_cache_create(void);
 Cache *ass_event_cache_create(void);
+Cache *ass_tags_cache_create(void);
 
 #endif                          /* LIBASS_CACHE_H */

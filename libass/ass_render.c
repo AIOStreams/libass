@@ -80,6 +80,7 @@ static void text_info_done(TextInfo* text_info)
 bool ass_render_context_init(RenderContext *state, ASS_Renderer *priv)
 {
     state->renderer = priv;
+    state->tag_buffer = (TagBuffer) {0};
 
     if (!text_info_init(&state->text_info))
         return false;
@@ -99,6 +100,7 @@ void ass_render_context_done(RenderContext *state)
         ass_shaper_free(state->shaper);
 
     text_info_done(&state->text_info);
+    ass_tag_buffer_free(&state->tag_buffer);
 }
 
 ASS_Renderer *ass_renderer_init(ASS_Library *library)
@@ -145,10 +147,12 @@ ASS_Renderer *ass_renderer_init(ASS_Library *library)
     priv->cache.metrics_cache = ass_glyph_metrics_cache_create();
     priv->cache.shape_cache = ass_shape_cache_create();
     priv->cache.event_cache = ass_event_cache_create();
+    priv->cache.tags_cache = ass_tags_cache_create();
     if (!priv->cache.font_cache || !priv->cache.bitmap_cache ||
         !priv->cache.composite_cache || !priv->cache.outline_cache ||
         !priv->cache.face_size_metrics_cache || !priv->cache.metrics_cache ||
-        !priv->cache.shape_cache || !priv->cache.event_cache)
+        !priv->cache.shape_cache || !priv->cache.event_cache ||
+        !priv->cache.tags_cache)
         goto fail;
 
     priv->cache.glyph_max = GLYPH_CACHE_MAX;
@@ -197,6 +201,7 @@ void ass_renderer_done(ASS_Renderer *render_priv)
     ass_cache_done(render_priv->cache.face_size_metrics_cache);
     ass_cache_done(render_priv->cache.metrics_cache);
     ass_cache_done(render_priv->cache.shape_cache);
+    ass_cache_done(render_priv->cache.tags_cache);
     ass_cache_done(render_priv->cache.font_cache);
 
     if (render_priv->fontselect)
@@ -2256,9 +2261,8 @@ static bool parse_events(RenderContext *state, ASS_Event *event)
         unsigned code = 0;
         while (*p) {
             if ((*p == '{') && (q = strchr(p, '}'))) {
-                p = ass_parse_tags(state, p, q, 1., false);
-                assert(*p == '}');
-                p++;
+                ass_apply_tags(state, p, q);
+                p = q + 1;
             } else if (state->drawing_scale) {
                 q = p;
                 if (*p == '{')
@@ -3461,6 +3465,7 @@ static void check_cache_limits(ASS_Renderer *priv, CacheStore *cache)
     ass_cache_cut(cache->bitmap_cache, bitmap_max);
     ass_cache_cut(cache->outline_cache, cache->glyph_max);
     ass_cache_cut(cache->shape_cache, SHAPE_CACHE_MAX_SIZE);
+    ass_cache_cut_unused(cache->tags_cache, EVENT_CACHE_FRAMES);
 }
 
 void ass_setup_shaper(ASS_Shaper *shaper, ASS_Renderer *render_priv)

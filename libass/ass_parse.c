@@ -32,33 +32,53 @@
 #define MAX_BE 127
 #define NBSP 0xa0   // unicode non-breaking space character
 
-struct arg {
+// A tag's argument, and what it reads as when read ahead.
+struct tag_arg {
     char *start, *end;
+    double number;
+    int32_t integer, hex;
+    bool read;
 };
 
-static inline int32_t argtoi32(struct arg arg)
+static const struct tag_arg no_arg = { "", "", 0, 0, 0, true };
+
+static inline int32_t argtoi32(struct tag_arg arg)
 {
+    if (arg.read)
+        return arg.integer;
     int32_t value;
     mystrtoi32(&arg.start, 10, &value);
     return value;
 }
 
-static inline double argtod(struct arg arg)
+static inline double argtod(struct tag_arg arg)
 {
+    if (arg.read)
+        return arg.number;
     double value;
     mystrtod(&arg.start, &value);
     return value;
 }
 
-static inline void push_arg(struct arg *args, int *nargs, char *start, char *end)
+// As colors and alpha are written: hex after any '&' and 'H'.
+static inline int32_t argtohex(struct tag_arg arg)
 {
-    if (*nargs <= MAX_VALID_NARGS) {
-        rskip_spaces(&end, start);
-        if (end > start) {
-            args[*nargs] = (struct arg) {start, end};
-            ++*nargs;
-        }
-    }
+    if (arg.read)
+        return arg.hex;
+    char *str = arg.start;
+    while (*str == '&' || *str == 'H')
+        ++str;
+    int32_t value = 0;
+    mystrtoi32(&str, 16, &value);
+    return value;
+}
+
+static void read_arg(struct tag_arg *arg)
+{
+    arg->number = argtod(*arg);
+    arg->integer = argtoi32(*arg);
+    arg->hex = argtohex(*arg);
+    arg->read = true;
 }
 
 /**
@@ -270,7 +290,7 @@ interpolate_alpha(long long now, int32_t t1, int32_t t2, int32_t t3,
  * parameters.  Translate it to correct for screen borders, if needed.
  */
 static bool parse_vector_clip(RenderContext *state,
-                              struct arg *args, int nargs)
+                              const struct tag_arg *args, int nargs)
 {
     if (nargs != 1 && nargs != 2)
         return false;
@@ -279,33 +299,16 @@ static bool parse_vector_clip(RenderContext *state,
     if (nargs == 2)
         scale = FFMAX(argtoi32(args[0]), 1);
 
-    struct arg text = args[nargs - 1];
+    struct tag_arg text = args[nargs - 1];
     state->clip_drawing_text.str = text.start;
     state->clip_drawing_text.len = text.end - text.start;
     state->clip_drawing_scale = scale;
     return true;
 }
 
-static int32_t parse_alpha_tag(char *str)
+static uint32_t color_arg(struct tag_arg arg)
 {
-    int32_t alpha = 0;
-
-    while (*str == '&' || *str == 'H')
-        ++str;
-
-    mystrtoi32(&str, 16, &alpha);
-    return alpha;
-}
-
-static uint32_t parse_color_tag(char *str)
-{
-    int32_t color = 0;
-
-    while (*str == '&' || *str == 'H')
-        ++str;
-
-    mystrtoi32(&str, 16, &color);
-    return ass_bswap32((uint32_t) color);
+    return ass_bswap32((uint32_t) argtohex(arg));
 }
 
 /**
@@ -451,17 +454,60 @@ static int find_tag(char **p)
     return TAG_NONE;
 }
 
+/*
+ * Override tags
+ *
+ * A block's tags are parsed out of its text first, then applied in order.
+ * The tags of a \t's last argument are parsed as a list of their own, applied
+ * as the \t is. The parsed tags of blocks of events that stay on screen are
+ * kept in the tags cache, their arguments read ahead.
+ */
+
+typedef struct parsed_tag {
+    uint8_t tag, nargs;
+    bool backslash_arg;
+    uint32_t args;              // its first in the block's arguments
+    uint32_t inner, n_inner;    // a \t's own tags, among the block's
+} ParsedTag;
+
+// Whether the tag is a \t with tags in its last argument.
+static inline bool inner_tags(const ParsedTag *tag)
+{
+    return tag->tag == TAG_T && tag->backslash_arg && tag->nargs >= 1 && tag->nargs <= 4;
+}
+
+static bool push_arg(TagBuffer *buf, ParsedTag *tag, char *start, char *end, bool read)
+{
+    if (tag->nargs > MAX_VALID_NARGS)
+        return true;
+    rskip_spaces(&end, start);
+    if (end <= start)
+        return true;
+    if (buf->n_args >= buf->max_args) {
+        size_t max = FFMAX(2 * buf->max_args, 16);
+        if (!ASS_REALLOC_ARRAY(buf->args, max))
+            return false;
+        buf->max_args = max;
+    }
+    struct tag_arg *arg = &buf->args[buf->n_args++];
+    *arg = (struct tag_arg) { start, end };
+    if (read)
+        read_arg(arg);
+    tag->nargs++;
+    return true;
+}
+
 /**
- * \brief Parse style override tags.
- * \param p string to parse
+ * \brief Parse the tags of a stretch of a block into the buffer
  * \param end end of string to parse, which must be '}', ')', or the first
  *            of a number of spaces immediately preceding '}' or ')'
- * \param pwr multiplier for some tag effects (comes from \t tags)
+ * \param read whether to read the arguments ahead
+ * \param first, count out: where its tags are in the buffer's
  */
-char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
-                     bool nested)
+static bool parse_tags(TagBuffer *buf, char *p, char *end, bool read,
+                       uint32_t *first, uint32_t *count)
 {
-    ASS_Renderer *render_priv = state->renderer;
+    *first = buf->n_tags;
     for (char *q; p < end; p = q) {
         while (*p != '\\' && p != end)
             ++p;
@@ -479,12 +525,14 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
 
         char *name_end = q;
 
-        // Store one extra element to be able to detect excess arguments
-        struct arg args[MAX_VALID_NARGS + 1];
-        int nargs = 0;
-        bool has_backslash_arg = false;
-        for (int i = 0; i <= MAX_VALID_NARGS; ++i)
-            args[i].start = args[i].end = "";
+        if (buf->n_tags >= buf->max_tags) {
+            size_t max = FFMAX(2 * buf->max_tags, 16);
+            if (!ASS_REALLOC_ARRAY(buf->tags, max))
+                return false;
+            buf->max_tags = max;
+        }
+        ParsedTag *tag = &buf->tags[buf->n_tags];
+        *tag = (ParsedTag) { .args = buf->n_args };
 
         // Split parenthesized arguments. Do this for all tags and before
         // any non-parenthesized argument because that's what VSFilter does.
@@ -504,20 +552,22 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
                     ++r;
 
                 if (*r == ',') {
-                    push_arg(args, &nargs, q, r);
+                    if (!push_arg(buf, tag, q, r, read))
+                        return false;
                     q = r + 1;
                 } else {
                     // Swallow the rest of the parenthesized string. This could
                     // be either a backslash-argument or simply the last argument.
                     if (*r == '\\') {
-                        has_backslash_arg = true;
+                        tag->backslash_arg = true;
                         char *paren = memchr(r, ')', end - r);
                         if (paren)
                             r = paren;
                         else
                             r = end;
                     }
-                    push_arg(args, &nargs, q, r);
+                    if (!push_arg(buf, tag, q, r, read))
+                        return false;
                     q = r;
                     // The closing parenthesis could be missing.
                     if (q != end)
@@ -527,11 +577,49 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
             }
         }
 
-        int tag = find_tag(&p);
-        if (tag > TAG_LAST_PARENTHESIZED)
-            push_arg(args, &nargs, p, name_end);
+        tag->tag = find_tag(&p);
+        if (tag->tag > TAG_LAST_PARENTHESIZED && !push_arg(buf, tag, p, name_end, read))
+            return false;
+        if (tag->tag == TAG_NONE) {
+            buf->n_args = tag->args;
+            continue;
+        }
+        buf->n_tags++;
 
-        switch (tag) {
+        // When a \t's tags run to the end, none can follow it.
+        if (inner_tags(tag) && !(buf->args[tag->args + tag->nargs - 1].end < end))
+            break;
+    }
+    *count = buf->n_tags - *first;
+
+    for (uint32_t i = *first; i < *first + *count; i++) {
+        if (!inner_tags(&buf->tags[i]))
+            continue;
+        const struct tag_arg *last = &buf->args[buf->tags[i].args + buf->tags[i].nargs - 1];
+        char *inner_end = last->end < end ? last->end : end;
+        uint32_t inner, n_inner;
+        if (!parse_tags(buf, last->start, inner_end, read, &inner, &n_inner))
+            return false;
+        buf->tags[i].inner = inner;
+        buf->tags[i].n_inner = n_inner;
+    }
+    return true;
+}
+
+/**
+ * \param pwr multiplier for some tag effects (comes from \t tags)
+ */
+static void apply_tags(RenderContext *state, const ParsedTag *tags,
+                       const struct tag_arg *all_args, uint32_t first, uint32_t count,
+                       double pwr, bool nested)
+{
+    ASS_Renderer *render_priv = state->renderer;
+    for (const ParsedTag *tag = tags + first; tag < tags + first + count; tag++) {
+        int nargs = tag->nargs;
+        bool has_backslash_arg = tag->backslash_arg;
+        const struct tag_arg *args = nargs ? all_args + tag->args : &no_arg;
+
+        switch (tag->tag) {
         // New tags introduced in vsfilter 2.39
         case TAG_XBORD: {
             double val;
@@ -787,7 +875,7 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
         case TAG_ALPHA: {
             int i;
             if (nargs) {
-                int32_t a = parse_alpha_tag(args->start);
+                int32_t a = argtohex(*args);
                 for (i = 0; i < 4; ++i)
                     change_alpha(&state->c[i], a, pwr);
             } else {
@@ -945,20 +1033,7 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
             // override tags, so it's pointless to try to parse them.
             if (!has_backslash_arg)
                 continue;
-            p = args[cnt].start;
-            if (args[cnt].end < end) {
-                assert(!nested);
-                p = ass_parse_tags(state, p, args[cnt].end, k, true);
-            } else {
-                assert(q == end);
-                // No other tags can possibly follow this \t tag,
-                // so we don't need to restore pwr after parsing \t.
-                // The recursive call is now essentially a tail call,
-                // so optimize it away.
-                pwr = k;
-                nested = true;
-                q = p;
-            }
+            apply_tags(state, tags, all_args, tag->inner, tag->n_inner, k, true);
             break;
         }
         case TAG_CLIP: {
@@ -985,7 +1060,7 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
         }
         case TAG_1C: {
             if (nargs) {
-                uint32_t val = parse_color_tag(args->start);
+                uint32_t val = color_arg(*args);
                 change_color(&state->c[0], val, pwr);
             } else
                 change_color(&state->c[0],
@@ -994,7 +1069,7 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
         }
         case TAG_2C: {
             if (nargs) {
-                uint32_t val = parse_color_tag(args->start);
+                uint32_t val = color_arg(*args);
                 change_color(&state->c[1], val, pwr);
             } else
                 change_color(&state->c[1],
@@ -1003,7 +1078,7 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
         }
         case TAG_3C: {
             if (nargs) {
-                uint32_t val = parse_color_tag(args->start);
+                uint32_t val = color_arg(*args);
                 change_color(&state->c[2], val, pwr);
             } else
                 change_color(&state->c[2],
@@ -1012,7 +1087,7 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
         }
         case TAG_4C: {
             if (nargs) {
-                uint32_t val = parse_color_tag(args->start);
+                uint32_t val = color_arg(*args);
                 change_color(&state->c[3], val, pwr);
             } else
                 change_color(&state->c[3],
@@ -1021,7 +1096,7 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
         }
         case TAG_1A: {
             if (nargs) {
-                uint32_t val = parse_alpha_tag(args->start);
+                uint32_t val = argtohex(*args);
                 change_alpha(&state->c[0], val, pwr);
             } else
                 change_alpha(&state->c[0],
@@ -1030,7 +1105,7 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
         }
         case TAG_2A: {
             if (nargs) {
-                uint32_t val = parse_alpha_tag(args->start);
+                uint32_t val = argtohex(*args);
                 change_alpha(&state->c[1], val, pwr);
             } else
                 change_alpha(&state->c[1],
@@ -1039,7 +1114,7 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
         }
         case TAG_3A: {
             if (nargs) {
-                uint32_t val = parse_alpha_tag(args->start);
+                uint32_t val = argtohex(*args);
                 change_alpha(&state->c[2], val, pwr);
             } else
                 change_alpha(&state->c[2],
@@ -1048,7 +1123,7 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
         }
         case TAG_4A: {
             if (nargs) {
-                uint32_t val = parse_alpha_tag(args->start);
+                uint32_t val = argtohex(*args);
                 change_alpha(&state->c[3], val, pwr);
             } else
                 change_alpha(&state->c[3],
@@ -1199,8 +1274,56 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
         }
         }
     }
+}
 
-    return p;
+size_t ass_tags_construct(void *key, void *value, void *priv)
+{
+    TagsHashKey *k = key;
+    ParsedTags *v = value;
+    TagBuffer buf = {0};
+    char *text = (char *) k->text.str;
+    uint32_t first;
+    v->ok = parse_tags(&buf, text, text + k->text.len - 1, true, &first, &v->n_tags);
+    v->tags = buf.tags;
+    v->args = buf.args;
+    return sizeof(*k) + sizeof(*v) + k->text.len +
+           buf.n_tags * sizeof(ParsedTag) + buf.n_args * sizeof(struct tag_arg);
+}
+
+void ass_tags_destruct(ParsedTags *value)
+{
+    free(value->tags);
+    free(value->args);
+}
+
+void ass_tag_buffer_free(TagBuffer *buf)
+{
+    free(buf->tags);
+    free(buf->args);
+}
+
+/**
+ * \brief Apply the override tags of a block
+ * \param p the block's '{'
+ * \param end its '}'
+ */
+void ass_apply_tags(RenderContext *state, char *p, char *end)
+{
+    if (state->event->Duration >= EVENT_CACHE_MIN_MS) {
+        TagsHashKey key = { .text = { p, end + 1 - p } };
+        ParsedTags *parsed = ass_cache_get(state->renderer->cache.tags_cache,
+                                           &state->cache_client, &key, NULL);
+        if (parsed && parsed->ok) {
+            apply_tags(state, parsed->tags, parsed->args, 0, parsed->n_tags, 1., false);
+            return;
+        }
+    }
+
+    TagBuffer *buf = &state->tag_buffer;
+    buf->n_tags = buf->n_args = 0;
+    uint32_t first, count;
+    if (parse_tags(buf, p, end, false, &first, &count))
+        apply_tags(state, buf->tags, buf->args, first, count, 1., false);
 }
 
 void ass_apply_transition_effects(RenderContext *state)

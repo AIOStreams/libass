@@ -235,6 +235,13 @@ typedef struct {
 
 #include "ass_shaper.h"
 
+// Override tags parsed for one use, see ass_parse.c
+typedef struct {
+    struct parsed_tag *tags;
+    struct tag_arg *args;
+    size_t n_tags, max_tags, n_args, max_args;
+} TagBuffer;
+
 // Renderer state.
 // Values like current font face, color, screen position, clipping and so on are stored here.
 struct render_context {
@@ -243,6 +250,7 @@ struct render_context {
     TextInfo text_info;
     ASS_Shaper *shaper;
     RasterizerData rasterizer;
+    TagBuffer tag_buffer;
 
     ASS_Event *event;
     ASS_Style *style;
@@ -346,6 +354,7 @@ typedef struct {
     Cache *face_size_metrics_cache;
     Cache *metrics_cache;
     Cache *shape_cache;
+    Cache *tags_cache;
     Cache *event_cache;
     size_t glyph_max;
     size_t bitmap_max_size;     // 0 = the default for the frame size

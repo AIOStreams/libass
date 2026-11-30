@@ -399,6 +399,44 @@ const CacheDesc shape_cache_desc = {
 };
 
 
+// override tags cache
+static bool tags_key_move(void *dst, void *src)
+{
+    TagsHashKey *d = dst, *s = src;
+    if (!d)
+        return true;
+
+    *d = *s;
+    d->text.str = ass_copy_string(s->text);
+    return d->text.str;
+}
+
+static void tags_key_destruct(void *key)
+{
+    TagsHashKey *k = key;
+    free((char *) k->text.str);
+}
+
+size_t ass_tags_construct(void *key, void *value, void *priv);
+void ass_tags_destruct(ParsedTags *value);
+
+static void tags_destruct(void *value)
+{
+    ass_tags_destruct(value);
+}
+
+const CacheDesc tags_cache_desc = {
+    .hash_func = tags_hash,
+    .compare_func = tags_compare,
+    .key_move_func = tags_key_move,
+    .construct_func = ass_tags_construct,
+    .key_destruct_func = tags_key_destruct,
+    .value_destruct_func = tags_destruct,
+    .key_size = sizeof(TagsHashKey),
+    .value_size = sizeof(ParsedTags)
+};
+
+
 // rendered event cache
 static bool event_key_move(void *dst, void *src)
 {
@@ -877,6 +915,11 @@ Cache *ass_bitmap_cache_create(void)
 Cache *ass_composite_cache_create(void)
 {
     return ass_cache_create(&composite_cache_desc);
+}
+
+Cache *ass_tags_cache_create(void)
+{
+    return ass_cache_create(&tags_cache_desc);
 }
 
 Cache *ass_event_cache_create(void)
