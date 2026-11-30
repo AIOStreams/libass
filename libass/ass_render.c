@@ -1513,11 +1513,23 @@ size_t ass_outline_construct(void *key, void *value, void *priv)
     return 1;
 }
 
+// A row of the glyph's matrix, then the outline's scale and offset. The row comes
+// in registers: read back from memory in pairs, it stalls store forwarding.
+static inline void transform_row(double out[3], double r0, double r1, double r2,
+                                 ASS_DVector scale, ASS_DVector offset)
+{
+    out[0] = r0 * scale.x;
+    out[1] = r1 * scale.y;
+    out[2] = r0 * offset.x + r1 * offset.y + r2;
+}
+
 /**
  * \brief Calculate outline transformation matrix
+ * \param scale, offset the outline's own transform, applied first
  */
-static void calc_transform_matrix(RenderContext *state,
-                                  GlyphInfo *info, double m[3][3])
+static void calc_transform_matrix(RenderContext *state, GlyphInfo *info,
+                                  ASS_DVector scale, ASS_DVector offset,
+                                  double m[3][3])
 {
     ASS_Renderer *render_priv = state->renderer;
 
@@ -1558,11 +1570,11 @@ static void calc_transform_matrix(RenderContext *state,
     double scale_x = dist * render_priv->par_scale_x;
     double offs_x = info->pos.x - info->shift.x * render_priv->par_scale_x;
     double offs_y = info->pos.y - info->shift.y;
-    for (int i = 0; i < 3; i++) {
-        m[0][i] = z4[i] * offs_x + x4[i] * scale_x;
-        m[1][i] = z4[i] * offs_y + y3[i] * dist;
-        m[2][i] = z4[i];
-    }
+    transform_row(m[0], z4[0] * offs_x + x4[0] * scale_x, z4[1] * offs_x + x4[1] * scale_x,
+                  z4[2] * offs_x + x4[2] * scale_x, scale, offset);
+    transform_row(m[1], z4[0] * offs_y + y3[0] * dist, z4[1] * offs_y + y3[1] * dist,
+                  z4[2] * offs_y + y3[2] * dist, scale, offset);
+    transform_row(m[2], z4[0], z4[1], z4[2], scale, offset);
 }
 
 /**
@@ -1585,14 +1597,9 @@ get_bitmap_glyph(RenderContext *state, GlyphInfo *info,
     if (!info->outline || info->symbol == '\n' || info->symbol == 0 || info->skip)
         return;
 
-    double m1[3][3], m2[3][3], m[3][3];
+    double m2[3][3], m[3][3];
     const ASS_Transform *tr = &info->transform;
-    calc_transform_matrix(state, info, m1);
-    for (int i = 0; i < 3; i++) {
-        m2[i][0] = m1[i][0] * tr->scale.x;
-        m2[i][1] = m1[i][1] * tr->scale.y;
-        m2[i][2] = m1[i][0] * tr->offset.x + m1[i][1] * tr->offset.y + m1[i][2];
-    }
+    calc_transform_matrix(state, info, tr->scale, tr->offset, m2);
     memcpy(m, m2, sizeof(m));
 
     if (info->effect_type == EF_KARAOKE_KF)
@@ -1644,11 +1651,7 @@ get_bitmap_glyph(RenderContext *state, GlyphInfo *info,
             (height + 2 * bord.y) / 64,
         };
         ASS_DVector offset = { -bord.x, -bord.y - info->asc };
-        for (int i = 0; i < 3; i++) {
-            m[i][0] = m1[i][0] * scale.x;
-            m[i][1] = m1[i][1] * scale.y;
-            m[i][2] = m1[i][0] * offset.x + m1[i][1] * offset.y + m1[i][2];
-        }
+        calc_transform_matrix(state, info, scale, offset, m);
     } else {
         if (!(flags & FILTER_NONZERO_BORDER))
             return;
