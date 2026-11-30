@@ -330,6 +330,127 @@ static ASS_Style *lookup_style_strict(ASS_Track *track, char *name, size_t len)
     return NULL;
 }
 
+enum {
+    TAG_NONE,
+    // take arguments in parentheses only
+    TAG_ICLIP, TAG_MOVE, TAG_POS, TAG_FADE, TAG_ORG, TAG_T, TAG_CLIP,
+    TAG_LAST_PARENTHESIZED = TAG_CLIP,
+    TAG_XBORD, TAG_YBORD, TAG_XSHAD, TAG_YSHAD, TAG_FAX, TAG_FAY, TAG_BLUR,
+    TAG_FSCX, TAG_FSCY, TAG_FSC, TAG_FSP, TAG_FS, TAG_BORD, TAG_FRX, TAG_FRY,
+    TAG_FRZ, TAG_FN, TAG_ALPHA, TAG_AN, TAG_A, TAG_1C, TAG_2C, TAG_3C, TAG_4C,
+    TAG_1A, TAG_2A, TAG_3A, TAG_4A, TAG_R, TAG_BE, TAG_B, TAG_I, TAG_KT,
+    TAG_KF, TAG_KO, TAG_K, TAG_SHAD, TAG_S, TAG_U, TAG_PBO, TAG_P, TAG_Q,
+    TAG_FE,
+};
+
+/**
+ * \brief Find the tag whose name (*p) starts with.
+ * If there is one, shift p to the first symbol after the name.
+ * Where one name starts with another, the first one listed wins.
+ */
+static int find_tag(char **p)
+{
+    switch (**p) {
+    case 'x':
+        if (mystrcmp(p, "xbord")) return TAG_XBORD;
+        if (mystrcmp(p, "xshad")) return TAG_XSHAD;
+        break;
+    case 'y':
+        if (mystrcmp(p, "ybord")) return TAG_YBORD;
+        if (mystrcmp(p, "yshad")) return TAG_YSHAD;
+        break;
+    case 'f':
+        if (mystrcmp(p, "fax")) return TAG_FAX;
+        if (mystrcmp(p, "fay")) return TAG_FAY;
+        if (mystrcmp(p, "fscx")) return TAG_FSCX;
+        if (mystrcmp(p, "fscy")) return TAG_FSCY;
+        if (mystrcmp(p, "fsc")) return TAG_FSC;
+        if (mystrcmp(p, "fsp")) return TAG_FSP;
+        if (mystrcmp(p, "fs")) return TAG_FS;
+        if (mystrcmp(p, "frx")) return TAG_FRX;
+        if (mystrcmp(p, "fry")) return TAG_FRY;
+        if (mystrcmp(p, "frz")) return TAG_FRZ;
+        if (mystrcmp(p, "fr")) return TAG_FRZ;
+        if (mystrcmp(p, "fn")) return TAG_FN;
+        if (mystrcmp(p, "fade")) return TAG_FADE;
+        if (mystrcmp(p, "fad")) return TAG_FADE;
+        if (mystrcmp(p, "fe")) return TAG_FE;
+        break;
+    case 'i':
+        if (mystrcmp(p, "iclip")) return TAG_ICLIP;
+        if (mystrcmp(p, "i")) return TAG_I;
+        break;
+    case 'b':
+        if (mystrcmp(p, "blur")) return TAG_BLUR;
+        if (mystrcmp(p, "bord")) return TAG_BORD;
+        if (mystrcmp(p, "be")) return TAG_BE;
+        if (mystrcmp(p, "b")) return TAG_B;
+        break;
+    case 'm':
+        if (mystrcmp(p, "move")) return TAG_MOVE;
+        break;
+    case 'a':
+        if (mystrcmp(p, "alpha")) return TAG_ALPHA;
+        if (mystrcmp(p, "an")) return TAG_AN;
+        if (mystrcmp(p, "a")) return TAG_A;
+        break;
+    case 'p':
+        if (mystrcmp(p, "pos")) return TAG_POS;
+        if (mystrcmp(p, "pbo")) return TAG_PBO;
+        if (mystrcmp(p, "p")) return TAG_P;
+        break;
+    case 'o':
+        if (mystrcmp(p, "org")) return TAG_ORG;
+        break;
+    case 't':
+        if (mystrcmp(p, "t")) return TAG_T;
+        break;
+    case 'c':
+        if (mystrcmp(p, "clip")) return TAG_CLIP;
+        if (mystrcmp(p, "c")) return TAG_1C;
+        break;
+    case '1':
+        if (mystrcmp(p, "1c")) return TAG_1C;
+        if (mystrcmp(p, "1a")) return TAG_1A;
+        break;
+    case '2':
+        if (mystrcmp(p, "2c")) return TAG_2C;
+        if (mystrcmp(p, "2a")) return TAG_2A;
+        break;
+    case '3':
+        if (mystrcmp(p, "3c")) return TAG_3C;
+        if (mystrcmp(p, "3a")) return TAG_3A;
+        break;
+    case '4':
+        if (mystrcmp(p, "4c")) return TAG_4C;
+        if (mystrcmp(p, "4a")) return TAG_4A;
+        break;
+    case 'r':
+        if (mystrcmp(p, "r")) return TAG_R;
+        break;
+    case 'k':
+        if (mystrcmp(p, "kt")) return TAG_KT;
+        if (mystrcmp(p, "kf")) return TAG_KF;
+        if (mystrcmp(p, "ko")) return TAG_KO;
+        if (mystrcmp(p, "k")) return TAG_K;
+        break;
+    case 'K':
+        if (mystrcmp(p, "K")) return TAG_KF;
+        break;
+    case 's':
+        if (mystrcmp(p, "shad")) return TAG_SHAD;
+        if (mystrcmp(p, "s")) return TAG_S;
+        break;
+    case 'u':
+        if (mystrcmp(p, "u")) return TAG_U;
+        break;
+    case 'q':
+        if (mystrcmp(p, "q")) return TAG_Q;
+        break;
+    }
+    return TAG_NONE;
+}
+
 /**
  * \brief Parse style override tags.
  * \param p string to parse
@@ -406,11 +527,13 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
             }
         }
 
-#define tag(name) (mystrcmp(&p, (name)) && (push_arg(args, &nargs, p, name_end), 1))
-#define complex_tag(name) mystrcmp(&p, (name))
+        int tag = find_tag(&p);
+        if (tag > TAG_LAST_PARENTHESIZED)
+            push_arg(args, &nargs, p, name_end);
 
+        switch (tag) {
         // New tags introduced in vsfilter 2.39
-        if (tag("xbord")) {
+        case TAG_XBORD: {
             double val;
             if (nargs) {
                 val = argtod(*args);
@@ -419,7 +542,9 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
             } else
                 val = state->style->Outline;
             state->border_x = val;
-        } else if (tag("ybord")) {
+            break;
+        }
+        case TAG_YBORD: {
             double val;
             if (nargs) {
                 val = argtod(*args);
@@ -428,7 +553,9 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
             } else
                 val = state->style->Outline;
             state->border_y = val;
-        } else if (tag("xshad")) {
+            break;
+        }
+        case TAG_XSHAD: {
             double val;
             if (nargs) {
                 val = argtod(*args);
@@ -436,7 +563,9 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
             } else
                 val = state->style->Shadow;
             state->shadow_x = val;
-        } else if (tag("yshad")) {
+            break;
+        }
+        case TAG_YSHAD: {
             double val;
             if (nargs) {
                 val = argtod(*args);
@@ -444,7 +573,9 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
             } else
                 val = state->style->Shadow;
             state->shadow_y = val;
-        } else if (tag("fax")) {
+            break;
+        }
+        case TAG_FAX: {
             double val;
             if (nargs) {
                 val = argtod(*args);
@@ -452,7 +583,9 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
                     val * pwr + state->fax * (1 - pwr);
             } else
                 state->fax = 0.;
-        } else if (tag("fay")) {
+            break;
+        }
+        case TAG_FAY: {
             double val;
             if (nargs) {
                 val = argtod(*args);
@@ -460,7 +593,9 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
                     val * pwr + state->fay * (1 - pwr);
             } else
                 state->fay = 0.;
-        } else if (complex_tag("iclip")) {
+            break;
+        }
+        case TAG_ICLIP: {
             if (nargs == 4) {
                 int32_t x0, y0, x1, y1;
                 x0 = argtoi32(args[0]);
@@ -480,7 +615,9 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
                 if (parse_vector_clip(state, args, nargs))
                     state->clip_drawing_mode = 1;
             }
-        } else if (tag("blur")) {
+            break;
+        }
+        case TAG_BLUR: {
             double val;
             if (nargs) {
                 val = argtod(*args);
@@ -490,8 +627,10 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
                 state->blur = val;
             } else
                 state->blur = 0.0;
-            // ASS standard tags
-        } else if (tag("fscx")) {
+            break;
+        }
+        // ASS standard tags
+        case TAG_FSCX: {
             double val;
             if (nargs) {
                 val = argtod(*args) / 100;
@@ -500,7 +639,9 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
             } else
                 val = state->style->ScaleX;
             state->scale_x = val;
-        } else if (tag("fscy")) {
+            break;
+        }
+        case TAG_FSCY: {
             double val;
             if (nargs) {
                 val = argtod(*args) / 100;
@@ -509,10 +650,14 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
             } else
                 val = state->style->ScaleY;
             state->scale_y = val;
-        } else if (tag("fsc")) {
+            break;
+        }
+        case TAG_FSC: {
             state->scale_x = state->style->ScaleX;
             state->scale_y = state->style->ScaleY;
-        } else if (tag("fsp")) {
+            break;
+        }
+        case TAG_FSP: {
             double val;
             if (nargs) {
                 val = argtod(*args);
@@ -520,7 +665,9 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
                     state->hspacing * (1 - pwr) + val * pwr;
             } else
                 state->hspacing = state->style->Spacing;
-        } else if (tag("fs")) {
+            break;
+        }
+        case TAG_FS: {
             double val = 0;
             if (nargs) {
                 val = argtod(*args);
@@ -532,7 +679,9 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
             if (val <= 0)
                 val = state->style->FontSize;
             state->font_size = val;
-        } else if (tag("bord")) {
+            break;
+        }
+        case TAG_BORD: {
             double val, xval, yval;
             if (nargs) {
                 val = argtod(*args);
@@ -544,7 +693,9 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
                 xval = yval = state->style->Outline;
             state->border_x = xval;
             state->border_y = yval;
-        } else if (complex_tag("move")) {
+            break;
+        }
+        case TAG_MOVE: {
             double x1, x2, y1, y2;
             int32_t t1, t2, delta_t, t;
             double x, y;
@@ -587,7 +738,9 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
                 state->detect_collisions = 0;
                 state->evt_type |= EVENT_POSITIONED;
             }
-        } else if (tag("frx")) {
+            break;
+        }
+        case TAG_FRX: {
             double val;
             if (nargs) {
                 val = argtod(*args);
@@ -595,7 +748,9 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
                     val * pwr + state->frx * (1 - pwr);
             } else
                 state->frx = 0.;
-        } else if (tag("fry")) {
+            break;
+        }
+        case TAG_FRY: {
             double val;
             if (nargs) {
                 val = argtod(*args);
@@ -603,7 +758,9 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
                     val * pwr + state->fry * (1 - pwr);
             } else
                 state->fry = 0.;
-        } else if (tag("frz") || tag("fr")) {
+            break;
+        }
+        case TAG_FRZ: {
             double val;
             if (nargs) {
                 val = argtod(*args);
@@ -612,7 +769,9 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
             } else
                 state->frz =
                     state->style->Angle;
-        } else if (tag("fn")) {
+            break;
+        }
+        case TAG_FN: {
             char *start = args->start;
             if (nargs && strncmp(start, "0", args->end - start)) {
                 skip_spaces(&start);
@@ -623,7 +782,9 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
                 state->family.len = strlen(state->style->FontName);
             }
             ass_update_font(state);
-        } else if (tag("alpha")) {
+            break;
+        }
+        case TAG_ALPHA: {
             int i;
             if (nargs) {
                 int32_t a = parse_alpha_tag(args->start);
@@ -639,8 +800,10 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
                 change_alpha(&state->c[3],
                              _a(state->style->BackColour), 1);
             }
-            // FIXME: simplify
-        } else if (tag("an")) {
+            break;
+        }
+        // FIXME: simplify
+        case TAG_AN: {
             int32_t val = argtoi32(*args);
             if ((state->parsed_tags & PARSED_A) == 0) {
                 if (val >= 1 && val <= 9)
@@ -650,7 +813,9 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
                         state->style->Alignment;
                 state->parsed_tags |= PARSED_A;
             }
-        } else if (tag("a")) {
+            break;
+        }
+        case TAG_A: {
             int32_t val = argtoi32(*args);
             if ((state->parsed_tags & PARSED_A) == 0) {
                 if (val >= 1 && val <= 11)
@@ -662,7 +827,9 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
                         state->style->Alignment;
                 state->parsed_tags |= PARSED_A;
             }
-        } else if (complex_tag("pos")) {
+            break;
+        }
+        case TAG_POS: {
             double v1, v2;
             if (nargs == 2) {
                 v1 = argtod(args[0]);
@@ -678,7 +845,9 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
                 state->pos_x = v1;
                 state->pos_y = v2;
             }
-        } else if (complex_tag("fade") || complex_tag("fad")) {
+            break;
+        }
+        case TAG_FADE: {
             int32_t a1, a2, a3;
             int32_t t1, t2, t3, t4;
             if (nargs == 2) {
@@ -713,7 +882,9 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
                 fade_stretch(state, now, (int32_t[4]) { t1, t2, t3, t4 });
                 state->parsed_tags |= PARSED_FADE;
             }
-        } else if (complex_tag("org")) {
+            break;
+        }
+        case TAG_ORG: {
             double v1, v2;
             if (nargs == 2) {
                 v1 = argtod(args[0]);
@@ -726,7 +897,9 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
                 state->have_origin = 1;
                 state->detect_collisions = 0;
             }
-        } else if (complex_tag("t")) {
+            break;
+        }
+        case TAG_T: {
             double accel;
             int cnt = nargs - 1;
             int32_t t1, t2, t, delta_t;
@@ -786,7 +959,9 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
                 nested = true;
                 q = p;
             }
-        } else if (complex_tag("clip")) {
+            break;
+        }
+        case TAG_CLIP: {
             if (nargs == 4) {
                 int32_t x0, y0, x1, y1;
                 x0 = argtoi32(args[0]);
@@ -806,70 +981,90 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
                 if (parse_vector_clip(state, args, nargs))
                     state->clip_drawing_mode = 0;
             }
-        } else if (tag("c") || tag("1c")) {
+            break;
+        }
+        case TAG_1C: {
             if (nargs) {
                 uint32_t val = parse_color_tag(args->start);
                 change_color(&state->c[0], val, pwr);
             } else
                 change_color(&state->c[0],
                              state->style->PrimaryColour, 1);
-        } else if (tag("2c")) {
+            break;
+        }
+        case TAG_2C: {
             if (nargs) {
                 uint32_t val = parse_color_tag(args->start);
                 change_color(&state->c[1], val, pwr);
             } else
                 change_color(&state->c[1],
                              state->style->SecondaryColour, 1);
-        } else if (tag("3c")) {
+            break;
+        }
+        case TAG_3C: {
             if (nargs) {
                 uint32_t val = parse_color_tag(args->start);
                 change_color(&state->c[2], val, pwr);
             } else
                 change_color(&state->c[2],
                              state->style->OutlineColour, 1);
-        } else if (tag("4c")) {
+            break;
+        }
+        case TAG_4C: {
             if (nargs) {
                 uint32_t val = parse_color_tag(args->start);
                 change_color(&state->c[3], val, pwr);
             } else
                 change_color(&state->c[3],
                              state->style->BackColour, 1);
-        } else if (tag("1a")) {
+            break;
+        }
+        case TAG_1A: {
             if (nargs) {
                 uint32_t val = parse_alpha_tag(args->start);
                 change_alpha(&state->c[0], val, pwr);
             } else
                 change_alpha(&state->c[0],
                              _a(state->style->PrimaryColour), 1);
-        } else if (tag("2a")) {
+            break;
+        }
+        case TAG_2A: {
             if (nargs) {
                 uint32_t val = parse_alpha_tag(args->start);
                 change_alpha(&state->c[1], val, pwr);
             } else
                 change_alpha(&state->c[1],
                              _a(state->style->SecondaryColour), 1);
-        } else if (tag("3a")) {
+            break;
+        }
+        case TAG_3A: {
             if (nargs) {
                 uint32_t val = parse_alpha_tag(args->start);
                 change_alpha(&state->c[2], val, pwr);
             } else
                 change_alpha(&state->c[2],
                              _a(state->style->OutlineColour), 1);
-        } else if (tag("4a")) {
+            break;
+        }
+        case TAG_4A: {
             if (nargs) {
                 uint32_t val = parse_alpha_tag(args->start);
                 change_alpha(&state->c[3], val, pwr);
             } else
                 change_alpha(&state->c[3],
                              _a(state->style->BackColour), 1);
-        } else if (tag("r")) {
+            break;
+        }
+        case TAG_R: {
             if (nargs) {
                 int len = args->end - args->start;
                 ass_reset_render_context(state,
                         lookup_style_strict(render_priv->track, args->start, len));
             } else
                 ass_reset_render_context(state, NULL);
-        } else if (tag("be")) {
+            break;
+        }
+        case TAG_BE: {
             double dval;
             if (nargs) {
                 int32_t val;
@@ -882,19 +1077,25 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
                 state->be = val;
             } else
                 state->be = 0;
-        } else if (tag("b")) {
+            break;
+        }
+        case TAG_B: {
             int32_t val = argtoi32(*args);
             if (!nargs || !(val == 0 || val == 1 || val >= 100))
                 val = state->style->Bold;
             state->bold = val;
             ass_update_font(state);
-        } else if (tag("i")) {
+            break;
+        }
+        case TAG_I: {
             int32_t val = argtoi32(*args);
             if (!nargs || !(val == 0 || val == 1))
                 val = state->style->Italic;
             state->italic = val;
             ass_update_font(state);
-        } else if (tag("kt")) {
+            break;
+        }
+        case TAG_KT: {
             // v4++
             double val = 0;
             if (nargs)
@@ -902,7 +1103,9 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
             state->effect_skip_timing = dtoi32(val);
             state->effect_timing = 0;
             state->reset_effect = true;
-        } else if (tag("kf") || tag("K")) {
+            break;
+        }
+        case TAG_KF: {
             double val = 100;
             if (nargs)
                 val = argtod(*args);
@@ -910,7 +1113,9 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
             state->effect_skip_timing +=
                     (uint32_t) state->effect_timing;
             state->effect_timing = dtoi32(val * 10);
-        } else if (tag("ko")) {
+            break;
+        }
+        case TAG_KO: {
             double val = 100;
             if (nargs)
                 val = argtod(*args);
@@ -918,7 +1123,9 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
             state->effect_skip_timing +=
                     (uint32_t) state->effect_timing;
             state->effect_timing = dtoi32(val * 10);
-        } else if (tag("k")) {
+            break;
+        }
+        case TAG_K: {
             double val = 100;
             if (nargs)
                 val = argtod(*args);
@@ -926,7 +1133,9 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
             state->effect_skip_timing +=
                     (uint32_t) state->effect_timing;
             state->effect_timing = dtoi32(val * 10);
-        } else if (tag("shad")) {
+            break;
+        }
+        case TAG_SHAD: {
             double val, xval, yval;
             if (nargs) {
                 val = argtod(*args);
@@ -939,7 +1148,9 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
                 xval = yval = state->style->Shadow;
             state->shadow_x = xval;
             state->shadow_y = yval;
-        } else if (tag("s")) {
+            break;
+        }
+        case TAG_S: {
             int32_t val = argtoi32(*args);
             if (!nargs || !(val == 0 || val == 1))
                 val = state->style->StrikeOut;
@@ -947,7 +1158,9 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
                 state->flags |= DECO_STRIKETHROUGH;
             else
                 state->flags &= ~DECO_STRIKETHROUGH;
-        } else if (tag("u")) {
+            break;
+        }
+        case TAG_U: {
             int32_t val = argtoi32(*args);
             if (!nargs || !(val == 0 || val == 1))
                 val = state->style->Underline;
@@ -955,25 +1168,35 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
                 state->flags |= DECO_UNDERLINE;
             else
                 state->flags &= ~DECO_UNDERLINE;
-        } else if (tag("pbo")) {
+            break;
+        }
+        case TAG_PBO: {
             double val = argtod(*args);
             state->pbo = val;
-        } else if (tag("p")) {
+            break;
+        }
+        case TAG_P: {
             int32_t val = argtoi32(*args);
             val = (val < 0) ? 0 : val;
             state->drawing_scale = val;
-        } else if (tag("q")) {
+            break;
+        }
+        case TAG_Q: {
             int32_t val = argtoi32(*args);
             if (!nargs || !(val >= 0 && val <= 3))
                 val = render_priv->track->WrapStyle;
             state->wrap_style = val;
-        } else if (tag("fe")) {
+            break;
+        }
+        case TAG_FE: {
             int32_t val;
             if (nargs)
                 val = argtoi32(*args);
             else
                 val = state->style->Encoding;
             state->font_encoding = val;
+            break;
+        }
         }
     }
 
