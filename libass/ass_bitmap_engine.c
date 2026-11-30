@@ -984,9 +984,6 @@ void ass_shift_vert_wasm(uint8_t *buf, ptrdiff_t stride,
 #endif
 
 
-BitmapBlendFunc ass_fix_outline_c;
-BitmapShiftFunc ass_shift_horz_c, ass_shift_vert_c;
-
 #define RASTERIZER_PROTOTYPES(tile_size, suffix) \
     FillSolidTileFunc     ass_fill_solid_tile     ## tile_size ## _ ## suffix; \
     FillHalfplaneTileFunc ass_fill_halfplane_tile ## tile_size ## _ ## suffix; \
@@ -1009,6 +1006,9 @@ BitmapShiftFunc ass_shift_horz_c, ass_shift_vert_c;
     BitmapBlendFunc ass_add_bitmaps_  ## suffix; \
     BitmapBlendFunc ass_imul_bitmaps_ ## suffix; \
     BitmapMulFunc   ass_mul_bitmaps_  ## suffix; \
+    BitmapBlendFunc ass_fix_outline_  ## suffix; \
+    BitmapShiftFunc ass_shift_horz_   ## suffix; \
+    BitmapShiftFunc ass_shift_vert_   ## suffix; \
     BeBlurFunc      ass_be_blur_      ## suffix;
 
 #define GENERIC_FUNCTION(name, suffix) \
@@ -1018,6 +1018,9 @@ BitmapShiftFunc ass_shift_horz_c, ass_shift_vert_c;
     GENERIC_FUNCTION(add_bitmaps,  suffix) \
     GENERIC_FUNCTION(imul_bitmaps, suffix) \
     GENERIC_FUNCTION(mul_bitmaps,  suffix) \
+    GENERIC_FUNCTION(fix_outline,  suffix) \
+    GENERIC_FUNCTION(shift_horz,   suffix) \
+    GENERIC_FUNCTION(shift_vert,   suffix) \
     GENERIC_FUNCTION(be_blur,      suffix)
 
 
@@ -1131,9 +1134,6 @@ BitmapEngine ass_bitmap_engine_init(unsigned mask)
     BLUR_PROTOTYPES(32, c)
     BitmapEngine engine = {0};
     engine.tile_order = mask & ASS_FLAG_LARGE_TILES ? 5 : 4;
-    engine.fix_outline = ass_fix_outline_c;
-    engine.shift_horz  = ass_shift_horz_c;
-    engine.shift_vert  = ass_shift_vert_c;
 
 #if CONFIG_ASM
     unsigned flags = ass_get_cpu_flags(mask);
@@ -1159,13 +1159,6 @@ BitmapEngine ass_bitmap_engine_init(unsigned mask)
     if (flags & ASS_CPU_FLAG_ARM_NEON) {
         ALL_PROTOTYPES(16, neon)
         ALL_FUNCTIONS(4, 16, neon)
-#if ARCH_ARM
-        BitmapBlendFunc ass_fix_outline_neon;
-        BitmapShiftFunc ass_shift_horz_neon, ass_shift_vert_neon;
-        engine.fix_outline = ass_fix_outline_neon;
-        engine.shift_horz  = ass_shift_horz_neon;
-        engine.shift_vert  = ass_shift_vert_neon;
-#endif
         return engine;
     }
 #endif

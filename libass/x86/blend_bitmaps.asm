@@ -273,3 +273,210 @@ INIT_XMM sse2
 MUL_BITMAPS
 INIT_YMM avx2
 MUL_BITMAPS
+
+;------------------------------------------------------------------------------
+; FIX_OUTLINE
+; void fix_outline(uint8_t *buf_o, ptrdiff_t stride_o,
+;                  const uint8_t *buf_g, ptrdiff_t stride_g,
+;                  size_t width, size_t height);
+;------------------------------------------------------------------------------
+
+; o > g ? o - g / 2 : 0, from m0 = o and m1 = g to m3
+%macro FIX_OUTLINE_BLOCK 0
+    psubusb m3, m0, m1
+    pcmpeqb m3, m4
+    psrlw m1, 1
+    pand m1, m5
+    psubb m0, m1
+    pandn m3, m0
+%endmacro
+
+%macro FIX_OUTLINE 0
+%if ARCH_X86_64
+cglobal fix_outline, 6,8,6
+    DECLARE_REG_TMP 7
+%else
+cglobal fix_outline, 5,7,6
+    DECLARE_REG_TMP 5
+%endif
+    lea r0, [r0 + r4]
+    lea r2, [r2 + r4]
+    neg r4
+    mov r6, r4
+    and r4, mmsize - 1
+    LOAD_EDGE_MASK 2, r4, t0
+    pxor m4, m4
+    pcmpeqb m5, m5
+    psrlw m5, 9
+    packuswb m5, m5
+%if !ARCH_X86_64
+    mov r5, r5m
+%endif
+    imul r5, r3
+    add r5, r2
+    mov r4, r6
+    jmp .loop_entry
+
+.width_loop:
+    FIX_OUTLINE_BLOCK
+    movu [r0 + r4 - mmsize], m3
+.loop_entry:
+    movu m0, [r0 + r4]
+    movu m1, [r2 + r4]
+    add r4, mmsize
+    jnc .width_loop
+    pand m1, m2
+    FIX_OUTLINE_BLOCK
+    movu [r0 + r4 - mmsize], m3
+    add r0, r1
+    add r2, r3
+    mov r4, r6
+    cmp r2, r5
+    jl .loop_entry
+    RET
+%endmacro
+
+INIT_XMM sse2
+FIX_OUTLINE
+INIT_YMM avx2
+FIX_OUTLINE
+
+;------------------------------------------------------------------------------
+; SHIFT_PART 1:m_dst, 2:m_src, 3:m_tmp
+; m_dst = m_src * shift >> 6 for every byte, with m5 = 0 and m6 = shift words
+;------------------------------------------------------------------------------
+
+%macro SHIFT_PART 3
+    punpckhbw m%3, m%2, m5
+    punpcklbw m%1, m%2, m5
+    pmullw m%3, m6
+    pmullw m%1, m6
+    psrlw m%3, 6
+    psrlw m%1, 6
+    packuswb m%1, m%3
+%endmacro
+
+;------------------------------------------------------------------------------
+; SHIFT_HORZ
+; void shift_horz(uint8_t *buf, ptrdiff_t stride,
+;                 size_t width, size_t height, int shift);
+;------------------------------------------------------------------------------
+
+; m0 - m1 + (m1 one byte on, m4's last byte first) to m0, m4 = m1
+%macro SHIFT_HORZ_BLOCK 0
+%if mmsize == 32
+    vperm2i128 m3, m1, m4, 0x03
+    palignr m3, m1, m3, 15
+%else
+    psrldq m4, 15
+    pslldq m3, m1, 1
+    por m3, m4
+%endif
+    psubb m0, m1
+    paddb m0, m3
+    mova m4, m1
+%endmacro
+
+%macro SHIFT_HORZ 0
+cglobal shift_horz, 5,7,8
+    imul r4d, 0x10001
+    BCASTD 6, r4d
+    lea r4, [r2 - 1]
+    mov r2, r4
+    and r2, ~(mmsize - 1)
+    and r4, mmsize - 1
+    neg r4
+    add r4, mmsize
+    LOAD_EDGE_MASK 7, r4, r5
+    pxor m5, m5
+    imul r3, r1
+    add r3, r0
+
+.row_loop:
+    pxor m4, m4
+    xor r4, r4
+    cmp r4, r2
+    je .last_block
+.block_loop:
+    mova m0, [r0 + r4]
+    SHIFT_PART 1, 0, 2
+    SHIFT_HORZ_BLOCK
+    mova [r0 + r4], m0
+    add r4, mmsize
+    cmp r4, r2
+    jb .block_loop
+.last_block:
+    mova m0, [r0 + r4]
+    SHIFT_PART 1, 0, 2
+    pand m1, m7
+    SHIFT_HORZ_BLOCK
+    mova [r0 + r4], m0
+    add r0, r1
+    cmp r0, r3
+    jb .row_loop
+    RET
+%endmacro
+
+INIT_XMM sse2
+SHIFT_HORZ
+INIT_YMM avx2
+SHIFT_HORZ
+
+;------------------------------------------------------------------------------
+; SHIFT_VERT
+; void shift_vert(uint8_t *buf, ptrdiff_t stride,
+;                 size_t width, size_t height, int shift);
+;------------------------------------------------------------------------------
+
+%macro SHIFT_VERT 0
+cglobal shift_vert, 5,7,8
+    imul r4d, 0x10001
+    BCASTD 6, r4d
+    mov r4, r2
+    neg r4
+    and r4, mmsize - 1
+    LOAD_EDGE_MASK 7, r4, r5
+    pxor m5, m5
+    dec r3
+    mov r4, r1
+    imul r4, r3
+    add r0, r4
+    xor r5, r5
+.col_loop:
+    pcmpeqb m4, m4
+    lea r6, [r5 + mmsize]
+    cmp r6, r2
+    jbe .full_block
+    mova m4, m7
+.full_block:
+    lea r6, [r0 + r5]
+    mova m0, [r6]
+    pxor m1, m1
+    mov r4, r3
+    test r4, r4
+    jz .top_row
+.row_loop:
+    sub r6, r1
+    psubb m0, m1
+    mova m2, [r6]
+    SHIFT_PART 3, 2, 1
+    pand m3, m4
+    paddb m0, m3
+    mova [r6 + r1], m0
+    mova m0, m2
+    mova m1, m3
+    dec r4
+    jnz .row_loop
+.top_row:
+    psubb m0, m1
+    mova [r6], m0
+    add r5, mmsize
+    cmp r5, r2
+    jb .col_loop
+    RET
+%endmacro
+
+INIT_XMM sse2
+SHIFT_VERT
+INIT_YMM avx2
+SHIFT_VERT
