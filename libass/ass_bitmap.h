@@ -41,13 +41,20 @@ void ass_free_bitmap(Bitmap *bm);
 
 struct render_context;
 
+void ass_bitmap_tiles(const BitmapEngine *engine, const Bitmap *bm,
+                      const ASS_Rect *window, ASS_Rect *tiles);
+
 bool ass_outline_to_bitmap(struct render_context *state, Bitmap *bm,
-                           ASS_Outline *outline1, ASS_Outline *outline2);
+                           ASS_Outline *outline1, ASS_Outline *outline2,
+                           const ASS_Rect *window);
 
 void ass_synth_blur(const BitmapEngine *engine, Bitmap *bm,
-                    int be, double blur_r2x, double blur_r2y);
+                    int be, double blur_r2x, double blur_r2y,
+                    const ASS_Rect *filled);
 
-bool ass_gaussian_blur(const BitmapEngine *engine, Bitmap *bm, double r2x, double r2y);
+bool ass_gaussian_blur(const BitmapEngine *engine, Bitmap *bm, double r2x, double r2y,
+                       const ASS_Rect *filled);
+int ass_blur_reach(double r2);
 void ass_shift_bitmap(const BitmapEngine *engine, Bitmap *bm,
                       int shift_x, int shift_y);
 void ass_fix_outline(const BitmapEngine *engine, Bitmap *bm_g, Bitmap *bm_o);

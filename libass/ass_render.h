@@ -21,6 +21,7 @@
 #define LIBASS_RENDER_H
 
 #include <inttypes.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <fribidi.h>
 #include <ft2build.h>
@@ -52,6 +53,8 @@
 #define CACHE_RETURN_LIMIT 8    // the default grows once they pass 1/this of it
 #define EVENT_CACHE_FRAMES 2    // a rendered event goes once this many frames in a row don't show it
 #define EVENT_CACHE_MIN_MS 50   // a shorter event is one frame of frame-by-frame typesetting
+#define WINDOW_SLOTS 4096       // bitmaps whose windows are counted in a frame, a power of two
+#define WINDOWS_MAX 4           // a bitmap asked for within more windows a frame is made whole
 
 #define PARSED_FADE (1<<0)
 #define PARSED_A    (1<<1)
@@ -62,6 +65,16 @@ typedef struct {
     long long from, until;
     bool moving;
 } Stretch;
+
+// What an event's first bitmap was made from at a render: the event is
+// changing shape when the next render's differs.
+typedef struct {
+    const void *outline;        // NULL before any bitmap
+    ASS_Vector matrix_x, matrix_y, matrix_z;
+    uint32_t name;              // of the bitmap in the renderer's made[]
+    unsigned frame;
+    bool windowed;
+} Shape;
 
 typedef struct {
     ASS_Image result;
@@ -276,6 +289,15 @@ struct render_context {
     int drawing_scale;          // currently reading: regular text if 0, drawing otherwise
     int clip_drawing_scale;
     int clip_drawing_mode;      // 0 = regular clip, 1 = inverse clip
+    Bitmap *clip_bm;            // the vector clip's bitmap, which goes at clip_pos
+    ASS_Vector clip_pos;
+
+    // Set while the event's bitmaps are only made within the part of the
+    // frame its images can show in.
+    bool windowed;
+    ASS_Rect visible;
+    Shape shape;
+    bool shares;
 
     Effect effect_type;
     int32_t effect_timing;
@@ -371,6 +393,11 @@ struct ass_renderer {
     CacheStore cache;
     RenderPool *pool;
 
+    // How each bitmap was made in a frame: the windows it was made within,
+    // counted, or whole. Slots are shared, so a count can get lost.
+    unsigned frame;
+    atomic_uint_least64_t made[WINDOW_SLOTS];
+
     BitmapEngine engine;
 
     ASS_Style user_override_style;
@@ -383,6 +410,10 @@ typedef struct render_priv {
     const char *stretch_text;
     uint32_t stretch_look;
     Stretch stretch;
+    // Its shape at the last render, and whether its bitmaps have been found
+    // to serve other events too.
+    Shape shape;
+    bool shares;
 } RenderPriv;
 
 typedef struct {

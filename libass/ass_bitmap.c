@@ -66,14 +66,15 @@ static void be_blur_post(uint8_t *buf, intptr_t stride, intptr_t width, intptr_t
 }
 
 void ass_synth_blur(const BitmapEngine *engine, Bitmap *bm,
-                    int be, double blur_r2x, double blur_r2y)
+                    int be, double blur_r2x, double blur_r2y,
+                    const ASS_Rect *filled)
 {
     if (!bm->buffer)
         return;
 
     // Apply gaussian blur
     if (blur_r2x > 0.001 || blur_r2y > 0.001)
-        ass_gaussian_blur(engine, bm, blur_r2x, blur_r2y);
+        ass_gaussian_blur(engine, bm, blur_r2x, blur_r2y, filled);
 
     if (!be)
         return;
@@ -146,16 +147,46 @@ bool ass_copy_bitmap(const BitmapEngine *engine, Bitmap *dst, const Bitmap *src)
     return true;
 }
 
+/**
+ * \brief Find the tiles of a bitmap that a window takes in
+ * \param window in: placed like the bitmap, NULL for all of it
+ */
+void ass_bitmap_tiles(const BitmapEngine *engine, const Bitmap *bm,
+                      const ASS_Rect *window, ASS_Rect *tiles)
+{
+    int order = engine->tile_order;
+    int mask = (1 << order) - 1;
+    *tiles = (ASS_Rect) { 0, 0, bm->stride >> order, bm->h >> order };
+    if (!window)
+        return;
+    tiles->x_min = FFMAX(tiles->x_min, ((int64_t) window->x_min - bm->left) >> order);
+    tiles->y_min = FFMAX(tiles->y_min, ((int64_t) window->y_min - bm->top) >> order);
+    tiles->x_max = FFMIN(tiles->x_max, ((int64_t) window->x_max - bm->left + mask) >> order);
+    tiles->y_max = FFMIN(tiles->y_max, ((int64_t) window->y_max - bm->top + mask) >> order);
+}
+
 bool ass_outline_to_bitmap(RenderContext *state, Bitmap *bm,
-                           ASS_Outline *outline1, ASS_Outline *outline2)
+                           ASS_Outline *outline1, ASS_Outline *outline2,
+                           const ASS_Rect *window)
 {
     ASS_Renderer *render_priv = state->renderer;
     RasterizerData *rst = &state->rasterizer;
-    if (outline1 && !ass_rasterizer_set_outline(rst, outline1, false)) {
+
+    ASS_Rect span, *part = NULL;
+    if (window) {
+        const int32_t far = 1 << 24;
+        span = (ASS_Rect) {
+            FFMINMAX(window->x_min, -far, far) * 64, FFMINMAX(window->y_min, -far, far) * 64,
+            FFMINMAX(window->x_max, -far, far) * 64, FFMINMAX(window->y_max, -far, far) * 64,
+        };
+        part = &span;
+    }
+
+    if (outline1 && !ass_rasterizer_set_outline(rst, outline1, false, part)) {
         ass_msg(render_priv->library, MSGL_WARN, "Failed to process glyph outline!\n");
         return false;
     }
-    if (outline2 && !ass_rasterizer_set_outline(rst, outline2, !!outline1)) {
+    if (outline2 && !ass_rasterizer_set_outline(rst, outline2, !!outline1, part)) {
         ass_msg(render_priv->library, MSGL_WARN, "Failed to process glyph outline!\n");
         return false;
     }
@@ -181,13 +212,15 @@ bool ass_outline_to_bitmap(RenderContext *state, Bitmap *bm,
 
     int32_t tile_w = (w + mask) & ~mask;
     int32_t tile_h = (h + mask) & ~mask;
-    if (!ass_alloc_bitmap(&render_priv->engine, bm, tile_w, tile_h, false))
+    if (!ass_alloc_bitmap(&render_priv->engine, bm, tile_w, tile_h, window))
         return false;
     bm->left = x_min;
     bm->top  = y_min;
 
+    ASS_Rect tiles;
+    ass_bitmap_tiles(&render_priv->engine, bm, window, &tiles);
     if (!ass_rasterizer_fill(&render_priv->engine, rst, bm->buffer,
-                             x_min, y_min, bm->stride, tile_h, bm->stride)) {
+                             x_min, y_min, bm->stride, tile_h, bm->stride, &tiles)) {
         ass_msg(render_priv->library, MSGL_WARN, "Failed to rasterize glyph!\n");
         ass_free_bitmap(bm);
         return false;

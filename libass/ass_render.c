@@ -722,13 +722,140 @@ static inline size_t bitmap_size(const Bitmap *bm)
     return bm->stride * bm->h;
 }
 
-/**
- * Iterate through a list of bitmaps and blend with clip vector, if
- * applicable. The blended bitmaps are added to a free list which is freed
- * at the start of a new frame.
+/*
+ * Windowed bitmaps
+ *
+ * An event under a vector clip shows little of its bitmaps. While it keeps
+ * changing shape, and so needs new ones every frame, they are only made
+ * within a window: the part the clip can show, and what the blur and the
+ * shadow bring into it from around. The rest of a windowed bitmap is empty.
+ *
+ * A bitmap that several events show parts of is better made whole, once. So
+ * the windows each bitmap is made within are counted for the frame, and an
+ * event that finds one of its own made within too many, or made whole for
+ * another event, goes back to whole bitmaps for good.
  */
-static void blend_vector_clip(RenderContext *state, ASS_Image *head)
+
+static const ASS_Rect whole_window = { INT32_MIN, INT32_MIN, INT32_MAX, INT32_MAX };
+
+static inline bool is_whole(const BitmapHashKey *key)
 {
+    return key->window.x_min == whole_window.x_min && key->window.x_max == whole_window.x_max;
+}
+
+enum { MADE_WHOLE = 0xFF };
+
+// Names a bitmap, whatever its window, among those made in a frame.
+static uint32_t bitmap_name(const BitmapHashKey *key)
+{
+    uint64_t a = (uintptr_t) key->outline ^ (uint64_t) (uint32_t) key->matrix_x.x << 32 ^
+                 (uint32_t) key->matrix_y.y ^ (uint64_t) (uint32_t) key->offset.x << 24;
+    uint64_t b = (uint64_t) (uint32_t) key->matrix_x.y << 32 ^ (uint32_t) key->matrix_y.x ^
+                 (uint64_t) (uint32_t) key->matrix_z.x << 17 ^ (uint64_t) (uint32_t) key->matrix_z.y << 47 ^
+                 (uint64_t) (uint32_t) key->offset.y << 8;
+    a = (a ^ b * 0x9E3779B97F4A7C15) * 0xD6E8FEB86659FD93;
+    return a >> 32;
+}
+
+static inline atomic_uint_least64_t *made_slot(ASS_Renderer *render_priv, uint32_t name)
+{
+    return &render_priv->made[name & (WINDOW_SLOTS - 1)];
+}
+
+// How many windows the bitmap was made within in that frame, or MADE_WHOLE.
+static unsigned bitmap_made(ASS_Renderer *render_priv, uint32_t name, unsigned frame)
+{
+    uint64_t slot = atomic_load_explicit(made_slot(render_priv, name), memory_order_relaxed);
+    if (slot >> 8 != ((uint64_t) name << 24 | (frame & 0xFFFFFF)))
+        return 0;
+    return slot & 0xFF;
+}
+
+static void note_made(ASS_Renderer *render_priv, const BitmapHashKey *key)
+{
+    uint32_t name = bitmap_name(key);
+    unsigned frame = render_priv->frame;
+    unsigned made = bitmap_made(render_priv, name, frame);
+    if (is_whole(key))
+        made = MADE_WHOLE;
+    else if (made < MADE_WHOLE - 1)
+        made++;
+    uint64_t slot = ((uint64_t) name << 24 | (frame & 0xFFFFFF)) << 8 | made;
+    atomic_store_explicit(made_slot(render_priv, name), slot, memory_order_relaxed);
+}
+
+/**
+ * \brief Decide at an event's first bitmap whether its bitmaps are windowed
+ * They are when the bitmap differs from the last render's, until one of the
+ * event's bitmaps is found to serve other events too.
+ */
+static void take_shape(RenderContext *state, const BitmapHashKey *key)
+{
+    ASS_Renderer *render_priv = state->renderer;
+    Shape *shape = &state->shape;
+    shape->outline = key->outline;
+    shape->matrix_x = key->matrix_x;
+    shape->matrix_y = key->matrix_y;
+    shape->matrix_z = key->matrix_z;
+    shape->name = bitmap_name(key);
+    shape->frame = render_priv->frame;
+
+    const ASS_RenderPriv *known = state->event->render_priv;
+    if (!known || !known->shape.outline) {
+        state->windowed = false;
+        return;
+    }
+    const Shape *last = &known->shape;
+    state->shares = known->shares || (last->windowed &&
+        bitmap_made(render_priv, last->name, last->frame) == MADE_WHOLE);
+    bool changed = shape->outline != last->outline ||
+        shape->matrix_x.x != last->matrix_x.x || shape->matrix_x.y != last->matrix_x.y ||
+        shape->matrix_y.x != last->matrix_y.x || shape->matrix_y.y != last->matrix_y.y ||
+        shape->matrix_z.x != last->matrix_z.x || shape->matrix_z.y != last->matrix_z.y;
+    state->windowed = state->windowed && changed && !state->shares;
+}
+
+/**
+ * \brief Get the bitmap of the key's outline under its transform
+ * \param pos where the bitmap goes in the frame
+ * \param need the part of the frame the bitmap is read in
+ */
+static Bitmap *get_bitmap(RenderContext *state, BitmapHashKey *key,
+                          ASS_Vector pos, const ASS_Rect *need)
+{
+    ASS_Renderer *render_priv = state->renderer;
+    Cache *cache = render_priv->cache.bitmap_cache;
+    if (state->windowed) {
+        if (!state->shape.outline)
+            take_shape(state, key);
+        state->shape.windowed = state->windowed;
+    }
+
+    if (state->windowed) {
+        key->window = (ASS_Rect) {
+            need->x_min - pos.x, need->y_min - pos.y,
+            need->x_max - pos.x, need->y_max - pos.y,
+        };
+        Bitmap *bm = ass_cache_peek(cache, &state->cache_client, key);
+        if (bm)
+            return bm;
+        if (bitmap_made(render_priv, bitmap_name(key), render_priv->frame) < WINDOWS_MAX)
+            return ass_cache_get(cache, &state->cache_client, key, state);
+        state->shares = true;
+        state->windowed = false;
+    }
+    key->window = whole_window;
+    return ass_cache_get(cache, &state->cache_client, key, state);
+}
+
+/**
+ * \brief Find the vector clip's bitmap and the part of the frame it leaves
+ * to the event's images
+ */
+static void find_vector_clip(RenderContext *state)
+{
+    state->clip_bm = NULL;
+    state->windowed = false;
     if (!state->clip_drawing_text.str)
         return;
 
@@ -748,18 +875,40 @@ static void blend_vector_clip(RenderContext *state, ASS_Image *head)
     m[0][2] = int_to_d6(render_priv->settings.left_margin);
     m[1][2] = int_to_d6(render_priv->settings.top_margin);
 
-    ASS_Vector pos;
     BitmapHashKey key;
     key.outline = ass_cache_get(render_priv->cache.outline_cache,
                                 &state->cache_client, &ol_key, render_priv);
     if (!key.outline || !key.outline->valid ||
-            !quantize_transform(m, &pos, NULL, true, &key))
+            !quantize_transform(m, &state->clip_pos, NULL, true, &key))
+        return;
+    key.window = whole_window;
+
+    Bitmap *bm = ass_cache_get(render_priv->cache.bitmap_cache,
+                               &state->cache_client, &key, state);
+    state->clip_bm = bm;
+    if (!bm || state->clip_drawing_mode)
         return;
 
-    Bitmap *clip_bm = ass_cache_get(render_priv->cache.bitmap_cache,
-                                    &state->cache_client, &key, state);
+    state->windowed = true;
+    state->visible = (ASS_Rect) {
+        state->clip_pos.x + bm->left, state->clip_pos.y + bm->top,
+        state->clip_pos.x + bm->left + bm->w, state->clip_pos.y + bm->top + bm->h,
+    };
+}
+
+/**
+ * Iterate through a list of bitmaps and blend with clip vector, if
+ * applicable. The blended bitmaps are added to a free list which is freed
+ * at the start of a new frame.
+ */
+static void blend_vector_clip(RenderContext *state, ASS_Image *head)
+{
+    Bitmap *clip_bm = state->clip_bm;
     if (!clip_bm)
         return;
+
+    ASS_Renderer *render_priv = state->renderer;
+    ASS_Vector pos = state->clip_pos;
 
     // Iterate through bitmaps and blend/clip them
     for (ASS_Image *cur = head; cur; cur = cur->next) {
@@ -1155,6 +1304,8 @@ init_render_context(RenderContext *state, ASS_Event *event)
     state->parsed_tags = 0;
     state->evt_type = EVENT_NORMAL;
     state->stretch = (Stretch) { LLONG_MIN, LLONG_MAX, false };
+    state->shape.outline = NULL;
+    state->shares = false;
 
     state->wrap_style = render_priv->track->WrapStyle;
 
@@ -1421,7 +1572,8 @@ static void
 get_bitmap_glyph(RenderContext *state, GlyphInfo *info,
                  int32_t *leftmost_x,
                  ASS_Vector *pos, ASS_Vector *pos_o,
-                 ASS_DVector *offset, bool first, int flags)
+                 ASS_DVector *offset, bool first, int flags,
+                 const ASS_Rect *need)
 {
     ASS_Renderer *render_priv = state->renderer;
 
@@ -1446,7 +1598,7 @@ get_bitmap_glyph(RenderContext *state, GlyphInfo *info,
     if (!quantize_transform(m, pos, offset, first, &key))
         return;
 
-    info->bm = ass_cache_get(render_priv->cache.bitmap_cache, &state->cache_client, &key, state);
+    info->bm = get_bitmap(state, &key, *pos, need);
     if (!info->bm || !info->bm->buffer)
         info->bm = NULL;
 
@@ -1571,7 +1723,7 @@ get_bitmap_glyph(RenderContext *state, GlyphInfo *info,
             !quantize_transform(m, pos_o, offset, false, &key))
         return;
 
-    info->bm_o = ass_cache_get(render_priv->cache.bitmap_cache, &state->cache_client, &key, state);
+    info->bm_o = get_bitmap(state, &key, *pos_o, need);
     if (!info->bm_o || !info->bm_o->buffer) {
         info->bm_o = NULL;
         *pos_o = *pos;
@@ -1602,8 +1754,10 @@ size_t ass_bitmap_construct(void *key, void *value, void *priv)
         ass_outline_transform_2d(&outline[1], &k->outline->outline[1], m);
     }
 
-    if (!ass_outline_to_bitmap(state, bm, &outline[0], &outline[1]))
+    if (!ass_outline_to_bitmap(state, bm, &outline[0], &outline[1],
+                               is_whole(k) ? NULL : &k->window))
         memset(bm, 0, sizeof(*bm));
+    note_made(state->renderer, k);
     ass_outline_free(&outline[0]);
     ass_outline_free(&outline[1]);
 
@@ -2481,6 +2635,26 @@ static double restore_blur(int qblur)
     return sigma * sigma;
 }
 
+/**
+ * \brief Find the part of the frame a run's bitmaps are read in
+ * A pixel of its images comes from as far as the blur reaches, and a shadow
+ * from where it is shifted from.
+ */
+static void run_window(const RenderContext *state, const FilterDesc *filter,
+                       ASS_Rect *need)
+{
+    int reach_x = ass_blur_reach(restore_blur(filter->blur_x)) + filter->be;
+    int reach_y = ass_blur_reach(restore_blur(filter->blur_y)) + filter->be;
+    if (filter->flags & FILTER_NONZERO_SHADOW) {
+        reach_x += abs(filter->shadow.x >> 6) + 1;
+        reach_y += abs(filter->shadow.y >> 6) + 1;
+    }
+    *need = (ASS_Rect) {
+        state->visible.x_min - reach_x, state->visible.y_min - reach_y,
+        state->visible.x_max + reach_x, state->visible.y_max + reach_y,
+    };
+}
+
 // Convert glyphs to bitmaps, combine them, apply blur, generate shadows.
 static void render_and_combine_glyphs(RenderContext *state,
                                       double device_x, double device_y)
@@ -2494,6 +2668,7 @@ static void render_and_combine_glyphs(RenderContext *state,
     CombinedBitmapInfo *combined_info = text_info->combined_bitmaps;
     CombinedBitmapInfo *current_info = NULL;
     ASS_DVector offset;
+    ASS_Rect need = { 0 };
     for (int i = 0; i < text_info->length; i++) {
         GlyphInfo *info = text_info->glyphs + i;
         if (info->starts_new_run) new_run = true;
@@ -2572,6 +2747,9 @@ static void render_and_combine_glyphs(RenderContext *state,
 
                 current_info->max_bitmap_count = MAX_SUB_BITMAPS_INITIAL;
 
+                if (state->windowed)
+                    run_window(state, filter, &need);
+
                 nb_bitmaps++;
                 new_run = false;
             }
@@ -2581,7 +2759,7 @@ static void render_and_combine_glyphs(RenderContext *state,
             info->pos.x = double_to_d6(device_x + d6_to_double(info->pos.x) * render_priv->par_scale_x);
             info->pos.y = double_to_d6(device_y) + info->pos.y;
             get_bitmap_glyph(state, info, &current_info->leftmost_x, &pos, &pos_o,
-                             &offset, !current_info->bitmap_count, flags);
+                             &offset, !current_info->bitmap_count, flags, &need);
 
             if (!info->bm && !info->bm_o)
                 continue;
@@ -2651,6 +2829,38 @@ static inline void rectangle_combine(ASS_Rect *rect, const Bitmap *bm, ASS_Vecto
     rectangle_update(rect, pos.x, pos.y, pos.x + bm->w, pos.y + bm->h);
 }
 
+// Extends a rect by the part of a placed bitmap that its window let be filled.
+static void filled_combine(const BitmapEngine *engine, ASS_Rect *rect,
+                           Bitmap *bm, ASS_Vector pos)
+{
+    const BitmapHashKey *key = ass_cache_key(bm);
+    pos.x += bm->left;
+    pos.y += bm->top;
+    if (is_whole(key)) {
+        rectangle_update(rect, pos.x, pos.y, pos.x + bm->w, pos.y + bm->h);
+        return;
+    }
+    ASS_Rect tiles;
+    ass_bitmap_tiles(engine, bm, &key->window, &tiles);
+    if (tiles.x_min >= tiles.x_max || tiles.y_min >= tiles.y_max)
+        return;
+    int order = engine->tile_order;
+    rectangle_update(rect, pos.x + (tiles.x_min << order), pos.y + (tiles.y_min << order),
+                     pos.x + FFMIN(tiles.x_max << order, bm->w), pos.y + (tiles.y_max << order));
+}
+
+// The filled part of a composite's bitmap, counted from the bitmap's corner.
+static const ASS_Rect *filled_within(ASS_Rect *filled, const Bitmap *bm)
+{
+    if (filled->x_min > filled->x_max)
+        *filled = (ASS_Rect) { 0 };
+    filled->x_min -= bm->left;
+    filled->x_max -= bm->left;
+    filled->y_min -= bm->top;
+    filled->y_max -= bm->top;
+    return filled;
+}
+
 /*
  * To find these values, simulate blur on the border between two
  * half-planes, one zero-filled (background) and the other filled
@@ -2690,21 +2900,28 @@ size_t ass_composite_construct(void *key, void *value, void *priv)
     v->id = (uint32_t)atomic_fetch_add_explicit(&composite_cache_id, 1,
                                                 memory_order_relaxed) + 1;
 
-    ASS_Rect rect, rect_o;
+    ASS_Rect rect, rect_o, filled, filled_o;
     rectangle_reset(&rect);
     rectangle_reset(&rect_o);
+    rectangle_reset(&filled);
+    rectangle_reset(&filled_o);
 
     size_t n_bm = 0, n_bm_o = 0;
     BitmapRef *last = NULL, *last_o = NULL;
+    bool blurs = k->filter.blur_x || k->filter.blur_y;
     for (int i = 0; i < k->bitmap_count; i++) {
         BitmapRef *ref = &k->bitmaps[i];
         if (ref->bm) {
             rectangle_combine(&rect, ref->bm, ref->pos);
+            if (blurs)
+                filled_combine(&render_priv->engine, &filled, ref->bm, ref->pos);
             last = ref;
             n_bm++;
         }
         if (ref->bm_o) {
             rectangle_combine(&rect_o, ref->bm_o, ref->pos_o);
+            if (blurs)
+                filled_combine(&render_priv->engine, &filled_o, ref->bm_o, ref->pos_o);
             last_o = ref;
             n_bm_o++;
         }
@@ -2766,8 +2983,10 @@ size_t ass_composite_construct(void *key, void *value, void *priv)
     double r2x = restore_blur(k->filter.blur_x);
     double r2y = restore_blur(k->filter.blur_y);
     if (!(flags & FILTER_NONZERO_BORDER) || (flags & FILTER_BORDER_STYLE_3))
-        ass_synth_blur(&render_priv->engine, &v->bm, k->filter.be, r2x, r2y);
-    ass_synth_blur(&render_priv->engine, &v->bm_o, k->filter.be, r2x, r2y);
+        ass_synth_blur(&render_priv->engine, &v->bm, k->filter.be, r2x, r2y,
+                       blurs ? filled_within(&filled, &v->bm) : NULL);
+    ass_synth_blur(&render_priv->engine, &v->bm_o, k->filter.be, r2x, r2y,
+                   blurs ? filled_within(&filled_o, &v->bm_o) : NULL);
 
     if (!(flags & FILTER_FILL_IN_BORDER) && !(flags & FILTER_FILL_IN_SHADOW))
         ass_fix_outline(&render_priv->engine, &v->bm, &v->bm_o);
@@ -3033,7 +3252,14 @@ render_event(RenderContext *state, ASS_Event *event,
 
     calculate_rotation_params(state, &bbox, device_x, device_y);
 
+    find_vector_clip(state);
     render_and_combine_glyphs(state, device_x, device_y);
+
+    ASS_RenderPriv *known = event->render_priv;
+    if (known && state->shape.outline) {
+        known->shape = state->shape;
+        known->shares = state->shares;
+    }
 
     memset(event_images, 0, sizeof(*event_images));
     // VSFilter does *not* shift lines with a border > margin to be within the
@@ -3103,8 +3329,6 @@ static void know_stretch(RenderContext *state, ASS_Event *event)
 {
     ASS_RenderPriv *known = event->render_priv;
     if (!known)
-        known = event->render_priv = calloc(1, sizeof(ASS_RenderPriv));
-    if (!known)
         return;
     known->stretch_text = event->Text;
     known->stretch_look = state->renderer->look_generation;
@@ -3127,6 +3351,8 @@ ass_render_event(RenderContext *state, ASS_Event *event,
         return render_event(state, event, event_images);
 
     // The stretch after the one known starts where that one ends.
+    if (!event->render_priv)
+        event->render_priv = calloc(1, sizeof(ASS_RenderPriv));
     const ASS_RenderPriv *known = event->render_priv;
     long long from = LLONG_MIN;
     if (known && known->stretch_text == event->Text &&
@@ -3352,6 +3578,7 @@ ass_start_frame(ASS_Renderer *render_priv, ASS_Track *track,
 
     render_priv->track = track;
     render_priv->time = now;
+    render_priv->frame++;
 
     ass_lazy_track_init(render_priv->library, render_priv->track);
 

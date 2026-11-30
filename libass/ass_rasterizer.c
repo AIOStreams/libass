@@ -54,6 +54,8 @@ static inline int ilog2(uint32_t n)
 bool ass_rasterizer_init(const BitmapEngine *engine, RasterizerData *rst, int outline_error)
 {
     rst->outline_error = outline_error;
+    rst->tile_order = engine->tile_order;
+    rst->upward = true;
     rst->linebuf[0] = rst->linebuf[1] = NULL;
     rst->size[0] = rst->capacity[0] = 0;
     rst->size[1] = rst->capacity[1] = 0;
@@ -262,8 +264,167 @@ static bool add_cubic(RasterizerData *rst, const ASS_Vector *pt)
 }
 
 
+/**
+ * \brief Add a segment of an outline to polyline
+ * \param cur in: the point after the segment's own, which start at cur[-n]
+ * \param end in: the point the segment ends at
+ */
+static inline bool add_segment(RasterizerData *rst, int n,
+                               const ASS_Vector *cur, const ASS_Vector *end)
+{
+    ASS_Vector p[4];
+    switch (n) {
+    case OUTLINE_LINE_SEGMENT:
+        return add_line(rst, cur[-1], *end);
+
+    case OUTLINE_QUADRATIC_SPLINE:
+        p[0] = cur[-2];
+        p[1] = cur[-1];
+        p[2] = *end;
+        return add_quadratic(rst, p);
+
+    case OUTLINE_CUBIC_SPLINE:
+        p[0] = cur[-3];
+        p[1] = cur[-2];
+        p[2] = cur[-1];
+        p[3] = *end;
+        return add_cubic(rst, p);
+
+    default:
+        return false;
+    }
+}
+
+static void update_bbox(RasterizerData *rst, size_t first)
+{
+    for (size_t k = first; k < rst->size[0]; k++) {
+        struct segment *line = &rst->linebuf[0][k];
+        rectangle_update(&rst->bbox,
+                         line->x_min, line->y_min,
+                         line->x_max, line->y_max);
+    }
+}
+
+/*
+ * Filling a window
+ *
+ * Winding counts come from outside the outline, so a window's tiles are
+ * filled as the end of a strip of tiles that starts at the top or the left
+ * of the outline, whichever makes the smaller strip. Only the segments that
+ * reach the strip turn into lines. The others still count towards the bounds:
+ * their ends always, and their lines when a control point lies past the ends.
+ */
+
+/**
+ * \brief Extend the bounds by the ends of the segments that turn into lines
+ * A segment does when its ends differ, and its lines then reach both. As a
+ * segment starts where the one before it ends, those are all the ends of the
+ * contours whose ends aren't all one point.
+ */
+static void bound_ends(ASS_Rect *bbox, const ASS_Outline *path)
+{
+    const ASS_Vector *start = path->points, *cur = start;
+    ASS_Rect ends = {0};
+    for (size_t i = 0; i < path->n_segments; i++) {
+        if (cur == start)
+            ends = (ASS_Rect) { start->x, start->y, start->x, start->y };
+        cur += path->segments[i] & OUTLINE_COUNT_MASK;
+        if (!(path->segments[i] & OUTLINE_CONTOUR_END)) {
+            rectangle_update(&ends, cur->x, cur->y, cur->x, cur->y);
+            continue;
+        }
+        if (ends.x_min != ends.x_max || ends.y_min != ends.y_max)
+            rectangle_update(bbox, ends.x_min, ends.y_min, ends.x_max, ends.y_max);
+        start = cur;
+    }
+}
+
+/**
+ * \brief Pick the strip for a window
+ * \param extra in: true to keep the way picked for the first outline
+ * The strip is a tile wider than the window, as tiles aren't placed yet.
+ */
+static void pick_strip(RasterizerData *rst, const ASS_Rect *window, bool extra)
+{
+    const ASS_Rect *bbox = &rst->bbox;
+    int32_t tile = 64 << rst->tile_order;
+    ASS_Rect *keep = &rst->keep;
+    *keep = (ASS_Rect) {
+        window->x_min - tile, window->y_min - tile,
+        window->x_max + tile, window->y_max + tile,
+    };
+    if (!extra) {
+        int64_t above = ((int64_t) keep->x_max - keep->x_min) * ((int64_t) keep->y_max - bbox->y_min);
+        int64_t beside = ((int64_t) keep->y_max - keep->y_min) * ((int64_t) keep->x_max - bbox->x_min);
+        rst->upward = above <= beside;
+    }
+    if (rst->upward)
+        keep->y_min = INT32_MIN;
+    else
+        keep->x_min = INT32_MIN;
+}
+
+// The sides of a rectangle the point is past: none when it is inside.
+static inline unsigned sides_past(const ASS_Rect *rect, ASS_Vector pt)
+{
+    return (pt.x < rect->x_min) | (pt.x >= rect->x_max) << 1 |
+           (pt.y < rect->y_min) << 2 | (pt.y >= rect->y_max) << 3;
+}
+
+/**
+ * \brief Add to polyline the segments of an outline that reach the strip
+ * Bounds have the ends of all segments already.
+ */
+static bool add_within_strip(RasterizerData *rst, const ASS_Outline *path)
+{
+    const ASS_Rect *keep = &rst->keep, *bbox = &rst->bbox;
+    const ASS_Vector *start = path->points, *cur = start;
+    unsigned side = 0, start_side = 0;
+    for (size_t i = 0; i < path->n_segments; i++) {
+        int n = path->segments[i] & OUTLINE_COUNT_MASK;
+        if (!n)
+            return false;
+        const ASS_Vector *beg = cur;
+        cur += n;
+
+        const ASS_Vector *end = cur;
+        if (beg == start)
+            side = start_side = sides_past(keep, *beg);
+        unsigned end_side = start_side;
+        if (path->segments[i] & OUTLINE_CONTOUR_END) {
+            end = start;
+            start = cur;
+        } else {
+            end_side = sides_past(keep, *end);
+        }
+
+        // A segment with all its points past one side is outside the strip,
+        // and only a control point can take its lines past its ends.
+        unsigned past = side & end_side;
+        bool bulges = false;
+        for (const ASS_Vector *pt = beg + 1; pt < cur; pt++) {
+            past &= sides_past(keep, *pt);
+            bulges |= pt->x < bbox->x_min || pt->x > bbox->x_max ||
+                      pt->y < bbox->y_min || pt->y > bbox->y_max;
+        }
+        side = end_side;
+        if (past && !bulges)
+            continue;
+
+        size_t first = rst->size[0];
+        if (!add_segment(rst, n, cur, end))
+            return false;
+        if (bulges)
+            update_bbox(rst, first);
+        if (past)
+            rst->size[0] = first;
+    }
+    return true;
+}
+
 bool ass_rasterizer_set_outline(RasterizerData *rst,
-                                const ASS_Outline *path, bool extra)
+                                const ASS_Outline *path, bool extra,
+                                const ASS_Rect *window)
 {
     if (!extra) {
         rectangle_reset(&rst->bbox);
@@ -276,57 +437,33 @@ bool ass_rasterizer_set_outline(RasterizerData *rst,
         assert(vec_in_range(path->points[i], OUTLINE_MAX));
 #endif
 
-    ASS_Vector *start = path->points, *cur = start;
-    for (size_t i = 0; i < path->n_segments; i++) {
-        int n = path->segments[i] & OUTLINE_COUNT_MASK;
-        cur += n;
-
-        ASS_Vector *end = cur, p[4];
-        if (path->segments[i] & OUTLINE_CONTOUR_END) {
-            end = start;
-            start = cur;
-        }
-
-        switch (n) {
-        case OUTLINE_LINE_SEGMENT:
-            if (!add_line(rst, cur[-1], *end))
-                return false;
-            break;
-
-        case OUTLINE_QUADRATIC_SPLINE:
-            p[0] = cur[-2];
-            p[1] = cur[-1];
-            p[2] = *end;
-            if (!add_quadratic(rst, p))
-                return false;
-            break;
-
-        case OUTLINE_CUBIC_SPLINE:
-            p[0] = cur[-3];
-            p[1] = cur[-2];
-            p[2] = cur[-1];
-            p[3] = *end;
-            if (!add_cubic(rst, p))
-                return false;
-            break;
-
-        default:
+    if (window) {
+        bound_ends(&rst->bbox, path);
+        pick_strip(rst, window, extra);
+        if (!add_within_strip(rst, path))
             return false;
-        }
-    }
-    assert(start == cur && (!cur || cur == path->points + path->n_points));
+    } else {
+        ASS_Vector *start = path->points, *cur = start;
+        for (size_t i = 0; i < path->n_segments; i++) {
+            int n = path->segments[i] & OUTLINE_COUNT_MASK;
+            cur += n;
 
-    for (size_t k = rst->n_first; k < rst->size[0]; k++) {
-        struct segment *line = &rst->linebuf[0][k];
-        rectangle_update(&rst->bbox,
-                         line->x_min, line->y_min,
-                         line->x_max, line->y_max);
+            ASS_Vector *end = cur;
+            if (path->segments[i] & OUTLINE_CONTOUR_END) {
+                end = start;
+                start = cur;
+            }
+            if (!add_segment(rst, n, cur, end))
+                return false;
+        }
+        assert(start == cur && (!cur || cur == path->points + path->n_points));
+        update_bbox(rst, rst->n_first);
     }
+
     if (!extra)
         rst->n_first = rst->size[0];
     return true;
 }
-
 
 static void segment_move_x(struct segment *line, int32_t x)
 {
@@ -537,26 +674,47 @@ static void polyline_split_vert(const struct segment *src, const size_t n_src[2]
 }
 
 
+/**
+ * \brief Find the tiles of a level to fill
+ * \param window in: the tiles to fill, counted from the level's corner; NULL for all
+ * \return false if the level has none of them
+ */
+static inline bool level_tiles(const BitmapEngine *engine, ASS_Rect *tiles,
+                               int width, int height, const ASS_Rect *window)
+{
+    *tiles = (ASS_Rect) { 0, 0, width >> engine->tile_order, height >> engine->tile_order };
+    if (!window)
+        return true;
+    tiles->x_min = FFMAX(tiles->x_min, window->x_min);
+    tiles->y_min = FFMAX(tiles->y_min, window->y_min);
+    tiles->x_max = FFMIN(tiles->x_max, window->x_max);
+    tiles->y_max = FFMIN(tiles->y_max, window->y_max);
+    return tiles->x_min < tiles->x_max && tiles->y_min < tiles->y_max;
+}
+
 static inline void rasterizer_fill_solid(const BitmapEngine *engine,
-                                         uint8_t *buf, int width, int height, ptrdiff_t stride,
+                                         uint8_t *buf, int width, int height,
+                                         const ASS_Rect *window, ptrdiff_t stride,
                                          int set)
 {
     assert(!(width  & ((1 << engine->tile_order) - 1)));
     assert(!(height & ((1 << engine->tile_order) - 1)));
 
+    ASS_Rect tiles;
+    level_tiles(engine, &tiles, width, height, window);
     ptrdiff_t step = 1 << engine->tile_order;
     ptrdiff_t tile_stride = stride * (1 << engine->tile_order);
-    width  >>= engine->tile_order;
-    height >>= engine->tile_order;
-    for (int y = 0; y < height; y++) {
-        for (int x = 0; x < width; x++)
+    buf += tiles.y_min * tile_stride;
+    for (int y = tiles.y_min; y < tiles.y_max; y++) {
+        for (int x = tiles.x_min; x < tiles.x_max; x++)
             ENGINE_CALL(engine, fill_solid, buf + x * step, stride, set);
         buf += tile_stride;
     }
 }
 
 static inline void rasterizer_fill_halfplane(const BitmapEngine *engine,
-                                             uint8_t *buf, int width, int height, ptrdiff_t stride,
+                                             uint8_t *buf, int width, int height,
+                                             const ASS_Rect *window, ptrdiff_t stride,
                                              int32_t a, int32_t b, int64_t c, int32_t scale)
 {
     assert(!(width  & ((1 << engine->tile_order) - 1)));
@@ -571,12 +729,13 @@ static inline void rasterizer_fill_halfplane(const BitmapEngine *engine,
     int64_t size = (int64_t) (abs_a + abs_b) << (engine->tile_order + 5);
     int64_t offs = ((int64_t) a + b) * (1 << (engine->tile_order + 5));
 
+    ASS_Rect tiles;
+    level_tiles(engine, &tiles, width, height, window);
     ptrdiff_t step = 1 << engine->tile_order;
     ptrdiff_t tile_stride = stride * (1 << engine->tile_order);
-    width  >>= engine->tile_order;
-    height >>= engine->tile_order;
-    for (int y = 0; y < height; y++) {
-        for (int x = 0; x < width; x++) {
+    buf += tiles.y_min * tile_stride;
+    for (int y = tiles.y_min; y < tiles.y_max; y++) {
+        for (int x = tiles.x_min; x < tiles.x_max; x++) {
             int64_t cc = c - (a * (int64_t) x + b * (int64_t) y) * (1 << (engine->tile_order + 6));
             int64_t offs_c = offs - cc;
             int64_t abs_c = offs_c < 0 ? -offs_c : offs_c;
@@ -623,13 +782,15 @@ static inline int get_fill_flags(struct segment *line, size_t n_lines, int windi
  * \param index index (0 or 1) of the input segment buffer (rst->linebuf)
  * \param offs current offset from the beginning of the buffer
  * \param winding bottom-left winding value
+ * \param window the tiles to fill, counted from this level's corner; NULL for all
  * \return false on error
  * Rasterizes (possibly recursive) one quad-tree level.
  * Truncates used input buffer.
  */
 static bool rasterizer_fill_level(const BitmapEngine *engine, RasterizerData *rst,
                                   uint8_t *buf, int width, int height, ptrdiff_t stride,
-                                  int index, const size_t n_lines[2], const int winding[2])
+                                  int index, const size_t n_lines[2], const int winding[2],
+                                  const ASS_Rect *window)
 {
     assert(width > 0 && height > 0);
     assert((unsigned) index < 2u && n_lines[0] + n_lines[1] <= rst->size[index]);
@@ -637,19 +798,25 @@ static bool rasterizer_fill_level(const BitmapEngine *engine, RasterizerData *rs
     assert(!(height & ((1 << engine->tile_order) - 1)));
 
     size_t offs = rst->size[index] - n_lines[0] - n_lines[1];
+    ASS_Rect tiles;
+    if (window && !level_tiles(engine, &tiles, width, height, window)) {
+        rst->size[index] = offs;
+        return true;
+    }
+
     struct segment *line = rst->linebuf[index] + offs, *line1 = line + n_lines[0];
     int flags0 = get_fill_flags(line,  n_lines[0], winding[0]);
     int flags1 = get_fill_flags(line1, n_lines[1], winding[1]);
     int flags = (flags0 | flags1) ^ FLAG_COMPLEX;
     if (flags & (FLAG_SOLID | FLAG_COMPLEX)) {
-        rasterizer_fill_solid(engine, buf, width, height, stride, flags & FLAG_SOLID);
+        rasterizer_fill_solid(engine, buf, width, height, window, stride, flags & FLAG_SOLID);
         rst->size[index] = offs;
         return true;
     }
     if (!(flags & FLAG_GENERIC) && ((flags0 ^ flags1) & FLAG_COMPLEX)) {
         if (flags1 & FLAG_COMPLEX)
             line = line1;
-        rasterizer_fill_halfplane(engine, buf, width, height, stride,
+        rasterizer_fill_halfplane(engine, buf, width, height, window, stride,
                                   line->a, line->b, line->c,
                                   flags & FLAG_REVERSE ? -line->scale : line->scale);
         rst->size[index] = offs;
@@ -692,10 +859,19 @@ static bool rasterizer_fill_level(const BitmapEngine *engine, RasterizerData *rs
     int height1 = height;
     size_t n_next0[2], n_next1[2];
     int winding1[2] = { winding[0], winding[1] };
+    ASS_Rect moved, *window1 = NULL;
+    if (window) {
+        moved = *window;
+        window1 = &moved;
+    }
     if (width > height) {
         width = 1 << ilog2(width - 1);
         width1 -= width;
         buf1 += width;
+        if (window) {
+            moved.x_min -= width >> engine->tile_order;
+            moved.x_max -= width >> engine->tile_order;
+        }
         polyline_split_horz(line, n_lines,
                             dst0, n_next0, dst1, n_next1,
                             winding1, (int32_t) width << 6);
@@ -703,6 +879,10 @@ static bool rasterizer_fill_level(const BitmapEngine *engine, RasterizerData *rs
         height = 1 << ilog2(height - 1);
         height1 -= height;
         buf1 += height * stride;
+        if (window) {
+            moved.y_min -= height >> engine->tile_order;
+            moved.y_max -= height >> engine->tile_order;
+        }
         polyline_split_vert(line, n_lines,
                             dst0, n_next0, dst1, n_next1,
                             winding1, (int32_t) height << 6);
@@ -710,10 +890,10 @@ static bool rasterizer_fill_level(const BitmapEngine *engine, RasterizerData *rs
     rst->size[index ^ 0] = offs  + n_next0[0] + n_next0[1];
     rst->size[index ^ 1] = offs1 + n_next1[0] + n_next1[1];
 
-    if (!rasterizer_fill_level(engine, rst, buf,  width,  height,  stride, index ^ 0, n_next0,  winding))
+    if (!rasterizer_fill_level(engine, rst, buf,  width,  height,  stride, index ^ 0, n_next0,  winding,  window))
         return false;
     assert(rst->size[index ^ 0] == offs);
-    if (!rasterizer_fill_level(engine, rst, buf1, width1, height1, stride, index ^ 1, n_next1, winding1))
+    if (!rasterizer_fill_level(engine, rst, buf1, width1, height1, stride, index ^ 1, n_next1, winding1, window1))
         return false;
     assert(rst->size[index ^ 1] == offs1);
     return true;
@@ -721,11 +901,33 @@ static bool rasterizer_fill_level(const BitmapEngine *engine, RasterizerData *rs
 
 bool ass_rasterizer_fill(const BitmapEngine *engine, RasterizerData *rst,
                          uint8_t *buf, int x0, int y0,
-                         int width, int height, ptrdiff_t stride)
+                         int width, int height, ptrdiff_t stride,
+                         const ASS_Rect *tiles)
 {
     assert(width > 0 && height > 0);
     assert(!(width  & ((1 << engine->tile_order) - 1)));
     assert(!(height & ((1 << engine->tile_order) - 1)));
+
+    int order = engine->tile_order;
+    ASS_Rect window = *tiles;
+    if (window.x_min >= window.x_max || window.y_min >= window.y_max)
+        return true;
+    bool part = window.x_min > 0 || window.x_max < width  >> order ||
+                window.y_min > 0 || window.y_max < height >> order;
+    if (part) {
+        // The strip is all that is filled, and the tiles are at its end.
+        int left = rst->upward ? window.x_min : 0;
+        int top  = rst->upward ? 0 : window.y_min;
+        buf += (top * stride + left) * (1 << order);
+        x0 += left << order;
+        y0 += top  << order;
+        width  = (window.x_max - left) << order;
+        height = (window.y_max - top)  << order;
+        window.x_min -= left;
+        window.x_max -= left;
+        window.y_min -= top;
+        window.y_max -= top;
+    }
     x0 *= 1 << 6;  y0 *= 1 << 6;
 
     struct segment *line = rst->linebuf[0];
@@ -781,5 +983,5 @@ bool ass_rasterizer_fill(const BitmapEngine *engine, RasterizerData *rst,
     rst->size[1] = 0;
     return rasterizer_fill_level(engine, rst,
                                  buf, width, height, stride,
-                                 0, n_lines, winding);
+                                 0, n_lines, winding, part ? &window : NULL);
 }

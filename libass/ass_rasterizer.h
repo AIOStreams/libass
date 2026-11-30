@@ -44,9 +44,15 @@ struct segment {
 
 typedef struct {
     int outline_error;  // acceptable error (in 1/64 pixel units)
+    int tile_order;
 
     // usable after rasterizer_set_outline
     ASS_Rect bbox;
+
+    // for an outline set with a window: the strip of the plane that gets
+    // lines, which reaches the window from above or else from the left
+    ASS_Rect keep;
+    bool upward;
 
     // internal buffers
     struct segment *linebuf[2];
@@ -63,22 +69,28 @@ void ass_rasterizer_done(RasterizerData *rst);
  * \brief Convert outline to polyline and calculate exact bounds
  * \param path in: source outline
  * \param extra in: true if path is second border outline
+ * \param window in: the only part of the plane a fill will be asked for
+ * (in 1/64 pixel units), NULL for any; the same for both outlines
  * \return false on error
  */
 bool ass_rasterizer_set_outline(RasterizerData *rst,
-                                const ASS_Outline *path, bool extra);
+                                const ASS_Outline *path, bool extra,
+                                const ASS_Rect *window);
 
 /**
  * \brief Polyline rasterization function
  * \param x0, y0, width, height in: source window (full pixel units)
  * \param buf out: aligned output buffer (size = stride * height)
  * \param stride output buffer stride (aligned)
+ * \param tiles in: the tiles to fill, counted from the buffer's corner and
+ * within the window the outline was set with; the rest of the buffer is kept
  * \return false on error
  * Deletes preprocessed polyline after work.
  */
 bool ass_rasterizer_fill(const BitmapEngine *engine, RasterizerData *rst,
                          uint8_t *buf, int x0, int y0,
-                         int width, int height, ptrdiff_t stride);
+                         int width, int height, ptrdiff_t stride,
+                         const ASS_Rect *tiles);
 
 
 #endif /* LIBASS_RASTERIZER_H */

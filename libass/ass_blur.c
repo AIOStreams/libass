@@ -166,11 +166,24 @@ static void find_best_method(BlurMethod *blur, double r2)
 }
 
 /**
+ * \brief Find how far from a pixel the blur reads
+ * \param r2 in: desired standard deviation squared
+ */
+int ass_blur_reach(double r2)
+{
+    BlurMethod blur;
+    find_best_method(&blur, r2);
+    return ((blur.radius + 5) << blur.level) - 5;
+}
+
+/**
  * \brief Perform approximate gaussian blur
  * \param r2x in: desired standard deviation along X axis squared
  * \param r2y in: desired standard deviation along Y axis squared
+ * \param filled in: the part of the bitmap that isn't empty, NULL for all
  */
-bool ass_gaussian_blur(const BitmapEngine *engine, Bitmap *bm, double r2x, double r2y)
+bool ass_gaussian_blur(const BitmapEngine *engine, Bitmap *bm, double r2x, double r2y,
+                       const ASS_Rect *filled)
 {
     BlurMethod blur_x, blur_y;
     find_best_method(&blur_x, r2x);
@@ -178,22 +191,54 @@ bool ass_gaussian_blur(const BitmapEngine *engine, Bitmap *bm, double r2x, doubl
         memcpy(&blur_y, &blur_x, sizeof(blur_y));
     else find_best_method(&blur_y, r2y);
 
-    uint32_t w = bm->w, h = bm->h;
     int offset_x = ((2 * blur_x.radius + 9) << blur_x.level) - 5;
     int offset_y = ((2 * blur_y.radius + 9) << blur_y.level) - 5;
+    uint32_t all_w = ((bm->w + offset_x) & ~((1 << blur_x.level) - 1)) - 4;
+    uint32_t all_h = ((bm->h + offset_y) & ~((1 << blur_y.level) - 1)) - 4;
+
+    // Only the filled part is blurred, cut where the passes and the dither
+    // keep to the grid they have on the whole bitmap.
+    int32_t x0 = 0, y0 = 0;
+    uint32_t w = bm->w, h = bm->h;
+    if (filled) {
+        int step_x = FFMAX(1 << blur_x.level, 1 << engine->align_order);
+        int step_y = FFMAX(1 << blur_y.level, 2);
+        x0 = FFMINMAX(filled->x_min, 0, bm->w) & ~(step_x - 1);
+        y0 = FFMINMAX(filled->y_min, 0, bm->h) & ~(step_y - 1);
+        w = FFMINMAX(filled->x_max, x0, bm->w) - x0;
+        h = FFMINMAX(filled->y_max, y0, bm->h) - y0;
+    }
+    bool part = w != bm->w || h != bm->h;
+    Bitmap all = {0};
+    if (part && !ass_alloc_bitmap(engine, &all, all_w, all_h, true))
+        return false;
+    all.left = bm->left - (((blur_x.radius + 4) << blur_x.level) - 4);
+    all.top  = bm->top  - (((blur_y.radius + 4) << blur_y.level) - 4);
+    if (!w || !h) {
+        ass_free_bitmap(bm);
+        *bm = all;
+        return true;
+    }
+
     uint32_t end_w = ((w + offset_x) & ~((1 << blur_x.level) - 1)) - 4;
     uint32_t end_h = ((h + offset_y) & ~((1 << blur_y.level) - 1)) - 4;
 
     const int stripe_width = 1 << (engine->align_order - 1);
     uint64_t size = (((uint64_t) end_w + stripe_width - 1) & ~(stripe_width - 1)) * end_h;
-    if (size > INT_MAX / 4)
+    if (size > INT_MAX / 4) {
+        if (part)
+            ass_free_bitmap(&all);
         return false;
+    }
 
     int16_t *tmp = ass_aligned_alloc(2 * stripe_width, 4 * size, false);
-    if (!tmp)
+    if (!tmp) {
+        if (part)
+            ass_free_bitmap(&all);
         return false;
+    }
 
-    ENGINE_CALL(engine, stripe_unpack, tmp, bm->buffer, bm->stride, w, h);
+    ENGINE_CALL(engine, stripe_unpack, tmp, bm->buffer + y0 * bm->stride + x0, bm->stride, w, h);
     int16_t *buf[2] = {tmp, tmp + size};
     int index = 0;
 
@@ -229,13 +274,22 @@ bool ass_gaussian_blur(const BitmapEngine *engine, Bitmap *bm, double r2x, doubl
 
     if (!ass_realloc_bitmap(engine, bm, w, h)) {
         ass_aligned_free(tmp);
+        if (part)
+            ass_free_bitmap(&all);
         return false;
     }
-    bm->left -= ((blur_x.radius + 4) << blur_x.level) - 4;
-    bm->top  -= ((blur_y.radius + 4) << blur_y.level) - 4;
-
     ENGINE_CALL(engine, stripe_pack, bm->buffer, bm->stride, buf[index], w, h);
     ass_aligned_free(tmp);
+    if (!part) {
+        bm->left = all.left;
+        bm->top  = all.top;
+        return true;
+    }
+
+    for (uint32_t y = 0; y < h; y++)
+        memcpy(all.buffer + (y0 + y) * all.stride + x0, bm->buffer + y * bm->stride, w);
+    ass_free_bitmap(bm);
+    *bm = all;
     return true;
 }
 

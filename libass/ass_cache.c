@@ -654,6 +654,22 @@ void *ass_cache_get(Cache *cache, CacheClient *client, void *key, void *priv)
     return value;
 }
 
+// Retrieve the value of a key the cache already has, NULL when it has none.
+// The key stays the caller's.
+void *ass_cache_peek(Cache *cache, CacheClient *client, void *key)
+{
+    const CacheDesc *desc = cache->desc;
+    ass_hashcode hash = desc->hash_func(key, ASS_HASH_INIT);
+    CacheItem *head = atomic_load_explicit(&cache->map[hash & (cache->buckets - 1)],
+                                           memory_order_acquire);
+    CacheItem *item = find_item(head, NULL, hash, desc, key);
+    if (!item)
+        return NULL;
+    use_item(cache, client, item);
+    wait_until_ready(cache, client, item);
+    return (char *) item + CACHE_ITEM_SIZE;
+}
+
 void ass_cache_use(CacheClient *client, void *value)
 {
     CacheItem *item = value_to_item(value);

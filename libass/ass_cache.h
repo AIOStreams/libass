@@ -131,6 +131,7 @@ typedef struct {
 // ass_cache_flush(), ass_cache_cut() and ass_cache_empty() may not overlap them.
 Cache *ass_cache_create(const CacheDesc *desc);
 void *ass_cache_get(Cache *cache, CacheClient *client, void *key, void *priv);
+void *ass_cache_peek(Cache *cache, CacheClient *client, void *key);
 void *ass_cache_key(void *value);
 void ass_cache_inc_ref(void *value);
 void ass_cache_dec_ref(void *value);
