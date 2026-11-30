@@ -324,6 +324,22 @@ if not asm_option.disabled()
         if host_system == 'darwin'
             asm_args += '-DPREFIX'
         endif
+    elif generic_cpu_family == 'arm'
+        # NEON intrinsics, with -mfpu=neon when the baseline lacks it; the CPU
+        # is then checked at run time
+        neon_args = cc.get_define('__ARM_NEON') == '' ? ['-mfpu=neon'] : []
+        enable_asm = cc.compiles(
+            '''#include <arm_neon.h>
+            uint8x16_t f(uint8x16_t a) { return vqaddq_u8(a, a); }''',
+            args: neon_args,
+            name: 'NEON intrinsics',
+        )
+        if enable_asm
+            conf.set('ARCH_ARM', 1)
+            asm_args += neon_args
+        else
+            warning('NEON intrinsics cannot be built; SIMD functions are disabled.')
+        endif
     else
         warning(
             'Assembly optimizations are not yet supported for the "@0@" architecture; disabling.'.format(

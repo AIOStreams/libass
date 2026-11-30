@@ -37,6 +37,7 @@ src_aarch64 = files(
     'aarch64/blur.S',
     'aarch64/rasterizer.S',
 )
+src_arm = files('arm/neon.c')
 src_fontconfig = files('ass_fontconfig.c')
 src_directwrite = files('ass_directwrite.c')
 src_coretext = files('ass_coretext.c')
@@ -90,6 +91,8 @@ if enable_asm
         asm_sources = src_x86
     elif generic_cpu_family == 'aarch64'
         asm_sources = src_aarch64
+    elif generic_cpu_family == 'arm'
+        asm_sources = src_arm
     endif
 
     if asm_is_nasm
@@ -101,6 +104,7 @@ if enable_asm
             sources: asm_sources,
             c_args: asm_args,
             include_directories: incs,
+            dependencies: deps,
         )
         libass_link_with += asm_lib
     endif

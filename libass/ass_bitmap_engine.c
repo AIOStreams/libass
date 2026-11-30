@@ -24,6 +24,11 @@
 #include "ass_bitmap_engine.h"
 #include "x86/cpuid.h"
 
+#if ARCH_ARM && !defined(__ARM_NEON) && defined(__linux__)
+#include <sys/auxv.h>
+#define ASS_HWCAP_NEON (1 << 12)  // HWCAP_NEON of the kernel
+#endif
+
 #if defined(__wasm_simd128__)
 #include <wasm_simd128.h>
 #include "ass_rasterizer.h"   // struct segment, SEGFLAG_* for the rasterizer port
@@ -1110,8 +1115,11 @@ unsigned ass_get_cpu_flags(unsigned mask)
 
 #endif
 
-#if ARCH_AARCH64
+#if ARCH_AARCH64 || (ARCH_ARM && defined(__ARM_NEON))
     flags = ASS_CPU_FLAG_ARM_NEON;
+#elif ARCH_ARM && defined(__linux__)
+    if (getauxval(AT_HWCAP) & ASS_HWCAP_NEON)
+        flags = ASS_CPU_FLAG_ARM_NEON;
 #endif
 
     return flags & mask;
@@ -1147,10 +1155,17 @@ BitmapEngine ass_bitmap_engine_init(unsigned mask)
         }
         return engine;
     }
-#elif ARCH_AARCH64
+#elif ARCH_AARCH64 || ARCH_ARM
     if (flags & ASS_CPU_FLAG_ARM_NEON) {
         ALL_PROTOTYPES(16, neon)
         ALL_FUNCTIONS(4, 16, neon)
+#if ARCH_ARM
+        BitmapBlendFunc ass_fix_outline_neon;
+        BitmapShiftFunc ass_shift_horz_neon, ass_shift_vert_neon;
+        engine.fix_outline = ass_fix_outline_neon;
+        engine.shift_horz  = ass_shift_horz_neon;
+        engine.shift_vert  = ass_shift_vert_neon;
+#endif
         return engine;
     }
 #endif

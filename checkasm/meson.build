@@ -2,6 +2,7 @@ checkasm_src = files(
     'checkasm.c',
     'rasterizer.c',
     'blend_bitmaps.c',
+    'shift_bitmap.c',
     'be_blur.c',
     'blur.c',
 )

@@ -50,6 +50,13 @@ libass_libass_internal_la_SOURCES += \
     libass/aarch64/blur.S \
     libass/aarch64/asm.S
 endif
+if ARM
+# own library for the flags NEON may need
+noinst_LTLIBRARIES += libass/libass_neon.la
+libass_libass_neon_la_SOURCES = libass/arm/neon.c
+libass_libass_neon_la_CFLAGS = $(AM_CFLAGS) $(NEON_CFLAGS)
+libass_libass_internal_la_LIBADD = libass/libass_neon.la
+endif
 endif
 
 if FONTCONFIG

@@ -59,6 +59,7 @@ static const struct {
 } tests[] = {
     { "rasterizer", checkasm_check_rasterizer },
     { "blend_bitmaps", checkasm_check_blend_bitmaps },
+    { "shift_bitmap", checkasm_check_shift_bitmap },
     { "be_blur", checkasm_check_be_blur },
     { "blur", checkasm_check_blur },
     { 0 }
@@ -74,7 +75,7 @@ static const struct {
     { "SSE2",               "sse2",      ASS_CPU_FLAG_X86_SSE2 },
     { "SSSE3",              "ssse3",     ASS_CPU_FLAG_X86_SSSE3 },
     { "AVX2",               "avx2",      ASS_CPU_FLAG_X86_AVX2 },
-#elif ARCH_AARCH64
+#elif ARCH_AARCH64 || ARCH_ARM
     { "NEON",               "neon",      ASS_CPU_FLAG_ARM_NEON },
 #endif
     { 0 }

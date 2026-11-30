@@ -105,4 +105,5 @@ void checkasm_check_blend_bitmaps(unsigned cpu_flag)
     check_blend_bitmaps(engine.add_bitmaps, "add_bitmaps");
     check_blend_bitmaps(engine.imul_bitmaps, "imul_bitmaps");
     check_mul_bitmaps(engine.mul_bitmaps);
+    check_blend_bitmaps(engine.fix_outline, "fix_outline");
 }
