@@ -53,6 +53,7 @@ static inline ass_hashcode ass_hash_buf(const void *buf, size_t len, ass_hashcod
 
 // type-specific functions
 // create hash/compare functions for bitmap, outline and composite cache
+#define HASH_FIELDS_MAX 64      // bytes of a key's members other than strings
 #define CREATE_HASH_FUNCTIONS
 #include "ass_cache_template.h"
 #define CREATE_COMPARISON_FUNCTIONS

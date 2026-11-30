@@ -36,18 +36,24 @@
 
 #elif defined(CREATE_HASH_FUNCTIONS)
 #undef CREATE_HASH_FUNCTIONS
+// Strings are hashed as they come and the other members all at once at the
+// end: a call costs about as much for one small member as for all of them.
 #define START(funcname, structname) \
     static ass_hashcode funcname##_hash(void *buf, ass_hashcode hval) \
     { \
-        struct structname *p = buf;
+        struct structname *p = buf; \
+        char fields[HASH_FIELDS_MAX]; \
+        size_t size = 0;
 #define GENERIC(type, member) \
-        hval = ass_hash_buf(&p->member, sizeof(p->member), hval);
+        memcpy(fields + size, &p->member, sizeof(p->member)); \
+        size += sizeof(p->member);
 #define STRING(member) \
         hval = ass_hash_buf(p->member.str, p->member.len, hval);
-#define VECTOR(member) GENERIC(, member.x); GENERIC(, member.y);
+#define VECTOR(member) GENERIC(, member.x) GENERIC(, member.y)
 #define RECT(member) GENERIC(, member)
 #define END(typedefname) \
-        return hval; \
+        assert(size <= sizeof(fields)); \
+        return size ? ass_hash_buf(fields, size, hval) : hval; \
     }
 
 #else
