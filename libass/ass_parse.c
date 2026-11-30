@@ -178,6 +178,64 @@ void ass_apply_fade(uint32_t *clr, int fade)
 }
 
 /**
+ * \brief Note that the event looks the same from `from` up to `until` of its
+ * own time, the frame's time being among those.
+ */
+static void same_within(RenderContext *state, long long from, long long until)
+{
+    Stretch *stretch = &state->stretch;
+    if (stretch->moving)
+        return;
+    stretch->from = FFMAX(stretch->from, from);
+    stretch->until = FFMIN(stretch->until, until);
+}
+
+/**
+ * \brief Note that the event keeps changing up to `until` of its own time.
+ */
+static void changes_until(RenderContext *state, long long until)
+{
+    Stretch *stretch = &state->stretch;
+    if (stretch->moving) {
+        stretch->until = FFMAX(stretch->until, until);
+        return;
+    }
+    long long now = state->renderer->time - state->event->Start;
+    *stretch = (Stretch) { now, until, true };
+}
+
+/**
+ * \brief Note that something changes the event from `from` up to `until` of
+ * its own time, and leaves it as it is before and after.
+ */
+static void changes_within(RenderContext *state, long long from, long long until)
+{
+    long long now = state->renderer->time - state->event->Start;
+    if (now < from)
+        same_within(state, LLONG_MIN, from);
+    else if (now < until)
+        changes_until(state, until);
+    else
+        same_within(state, until, LLONG_MAX);
+}
+
+/**
+ * \brief Note the stretch interpolate_alpha() gives one value all through,
+ * or that it is between two.
+ */
+static void fade_stretch(RenderContext *state, long long now, const int32_t at[4])
+{
+    long long from = LLONG_MIN;
+    int i = 0;
+    for (; i < 4 && now >= at[i]; i++)
+        from = FFMAX(from, at[i]);
+    if (i == 1 || i == 3)
+        changes_until(state, at[i]);
+    else
+        same_within(state, from, i < 4 ? at[i] : LLONG_MAX);
+}
+
+/**
  * \brief Calculate alpha value by piecewise linear function
  * Used for \fad, \fade implementation.
  */
@@ -487,7 +545,6 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
             state->border_x = xval;
             state->border_y = yval;
         } else if (complex_tag("move")) {
-            state->timed = true;
             double x1, x2, y1, y2;
             int32_t t1, t2, delta_t, t;
             double x, y;
@@ -515,6 +572,7 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
             }
             delta_t = (uint32_t) t2 - t1;
             t = render_priv->time - state->event->Start;
+            changes_within(state, t1 + 1LL, FFMAX(t1 + 1LL, t2));
             if (t <= t1)
                 k = 0.;
             else if (t >= t2)
@@ -621,7 +679,6 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
                 state->pos_y = v2;
             }
         } else if (complex_tag("fade") || complex_tag("fad")) {
-            state->timed = true;
             int32_t a1, a2, a3;
             int32_t t1, t2, t3, t4;
             if (nargs == 2) {
@@ -650,10 +707,10 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
                 t3 = (uint32_t) t4 - t3;
             }
             if ((state->parsed_tags & PARSED_FADE) == 0) {
+                long long now = render_priv->time - state->event->Start;
                 state->fade =
-                    interpolate_alpha(render_priv->time -
-                            state->event->Start, t1, t2,
-                            t3, t4, a1, a2, a3);
+                    interpolate_alpha(now, t1, t2, t3, t4, a1, a2, a3);
+                fade_stretch(state, now, (int32_t[4]) { t1, t2, t3, t4 });
                 state->parsed_tags |= PARSED_FADE;
             }
         } else if (complex_tag("org")) {
@@ -670,7 +727,6 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
                 state->detect_collisions = 0;
             }
         } else if (complex_tag("t")) {
-            state->timed = true;
             double accel;
             int cnt = nargs - 1;
             int32_t t1, t2, t, delta_t;
@@ -699,6 +755,7 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
                 t2 = state->event->Duration;
             delta_t = (uint32_t) t2 - t1;
             t = render_priv->time - state->event->Start;        // FIXME: move to render_context
+            changes_within(state, t1, FFMAX(t1, t2));
             if (t < t1)
                 k = 0.;
             else if (t >= t2)
@@ -839,7 +896,6 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
             ass_update_font(state);
         } else if (tag("kt")) {
             // v4++
-            state->timed = true;
             double val = 0;
             if (nargs)
                 val = argtod(*args) * 10;
@@ -847,7 +903,6 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
             state->effect_timing = 0;
             state->reset_effect = true;
         } else if (tag("kf") || tag("K")) {
-            state->timed = true;
             double val = 100;
             if (nargs)
                 val = argtod(*args);
@@ -856,7 +911,6 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
                     (uint32_t) state->effect_timing;
             state->effect_timing = dtoi32(val * 10);
         } else if (tag("ko")) {
-            state->timed = true;
             double val = 100;
             if (nargs)
                 val = argtod(*args);
@@ -865,7 +919,6 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
                     (uint32_t) state->effect_timing;
             state->effect_timing = dtoi32(val * 10);
         } else if (tag("k")) {
-            state->timed = true;
             double val = 100;
             if (nargs)
                 val = argtod(*args);
@@ -974,7 +1027,7 @@ void ass_apply_transition_effects(RenderContext *state)
         state->scroll_shift =
             (render_priv->time - event->Start) / delay;
         state->evt_type |= EVENT_HSCROLL;
-        state->timed = true;
+        changes_until(state, LLONG_MAX);
         state->detect_collisions = 0;
         state->wrap_style = 2;
         return;
@@ -1014,7 +1067,7 @@ void ass_apply_transition_effects(RenderContext *state)
         state->scroll_y0 = y0;
         state->scroll_y1 = y1;
         state->evt_type |= EVENT_VSCROLL;
-        state->timed = true;
+        changes_until(state, LLONG_MAX);
         state->detect_collisions = 0;
     }
 
@@ -1079,6 +1132,7 @@ void ass_process_karaoke_effects(RenderContext *state)
 
         if (effect_type != EF_KARAOKE_KF)
             tm_end = tm_start;
+        changes_within(state, tm_start, tm_end);
 
         int x;
         if (tm_current < tm_start)

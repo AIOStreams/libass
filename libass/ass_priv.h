@@ -73,6 +73,9 @@ struct parser_priv {
     // first n_spanned of them: a frame passes over the blocks it falls outside.
     long long *block_start, *block_end;
     int n_spanned, max_blocks;
+
+    // ass_track_events_modified() calls, part of the renderer's look
+    unsigned edits;
 };
 
 #define EVENT_BLOCK 64

@@ -45,9 +45,9 @@ typedef struct {
     ShapedGlyph *glyphs;
 } ShapeHashValue;
 
-// A rendered event that doesn't change with time
+// A rendered event, for a stretch of its time it looks the same all through
 typedef struct {
-    bool timed;             // it does: rendered every frame, nothing kept
+    long long until;        // the stretch's end; LLONG_MIN when nothing is kept
     bool rendered;
     ASS_Image *imgs;        // before collisions move them; held
     int top, height, left, width;

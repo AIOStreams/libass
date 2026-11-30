@@ -158,6 +158,8 @@ START(event, event_hash_key)
     GENERIC(int, margin_l)
     GENERIC(int, margin_r)
     GENERIC(int, margin_v)
+    GENERIC(long long, duration)
+    GENERIC(long long, from)    // where the stretch starts in the event's time
     STRING(effect)
     STRING(text)
 END(EventHashKey)

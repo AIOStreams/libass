@@ -56,6 +56,13 @@
 #define PARSED_FADE (1<<0)
 #define PARSED_A    (1<<1)
 
+// A stretch of an event's own time: the event looks the same all through it,
+// or, when moving, keeps changing until its end.
+typedef struct {
+    long long from, until;
+    bool moving;
+} Stretch;
+
 typedef struct {
     ASS_Image result;
     void *source;               // the cache value its bitmap belongs to, held
@@ -231,7 +238,7 @@ struct render_context {
     double font_size;
     int parsed_tags;
     int flags;                  // decoration flags (underline/strike-through)
-    bool timed;                 // the event looks different at other times
+    Stretch stretch;            // the one the frame's time is in
 
     int alignment;              // alignment overrides go here; if zero, style value will be used
     int justify;                // justify instructions
@@ -372,10 +379,10 @@ struct ass_renderer {
 typedef struct render_priv {
     int top, height, left, width;
     int render_id;
-    // The Text and look_generation it was found to change with time under:
-    // while both stay, it skips the event cache.
-    const char *timed_text;
-    uint32_t timed_look;
+    // The stretch it was last rendered in, under this Text and look_generation.
+    const char *stretch_text;
+    uint32_t stretch_look;
+    Stretch stretch;
 } RenderPriv;
 
 typedef struct {

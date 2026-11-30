@@ -1154,7 +1154,7 @@ init_render_context(RenderContext *state, ASS_Event *event)
     state->event = event;
     state->parsed_tags = 0;
     state->evt_type = EVENT_NORMAL;
-    state->timed = false;
+    state->stretch = (Stretch) { LLONG_MIN, LLONG_MAX, false };
 
     state->wrap_style = render_priv->track->WrapStyle;
 
@@ -3077,9 +3077,12 @@ size_t ass_event_construct(void *key, void *value, void *priv)
 
     c->ok = render_event(c->state, c->event, &c->images);
     c->rendered = true;
-    *v = (EventHashValue) { .timed = c->state->timed, .rendered = c->ok };
+    // A stretch looked up under another's start, or one of change, isn't kept.
+    const Stretch *stretch = &c->state->stretch;
+    bool kept = !stretch->moving && stretch->from == k->from;
+    *v = (EventHashValue) { .until = kept ? stretch->until : LLONG_MIN, .rendered = c->ok };
     size_t size = sizeof(*v) + k->effect.len + k->text.len;
-    if (!c->ok || v->timed)
+    if (!c->ok || !kept)
         return size;
 
     v->imgs = c->images.imgs;
@@ -3094,19 +3097,48 @@ size_t ass_event_construct(void *key, void *value, void *priv)
 }
 
 /**
- * \brief Render an event, or copy its images from the event cache when it
- * doesn't change with time; collisions move the copies.
+ * \brief Keep the stretch the event was just rendered in with the event.
+ */
+static void know_stretch(RenderContext *state, ASS_Event *event)
+{
+    ASS_RenderPriv *known = event->render_priv;
+    if (!known)
+        known = event->render_priv = calloc(1, sizeof(ASS_RenderPriv));
+    if (!known)
+        return;
+    known->stretch_text = event->Text;
+    known->stretch_look = state->renderer->look_generation;
+    known->stretch = state->stretch;
+}
+
+/**
+ * \brief Render an event, or copy its images from the event cache while it
+ * looks as it did when they were made; collisions move the copies.
  */
 bool
 ass_render_event(RenderContext *state, ASS_Event *event,
                  EventImages *event_images)
 {
     ASS_Renderer *render_priv = state->renderer;
-    ASS_RenderPriv *known = event->render_priv;
+    long long now = render_priv->time - event->Start;
+    // Tags take the event's time as an int32_t.
     if (!event->Text || event->Duration < EVENT_CACHE_MIN_MS ||
-        (known && known->timed_text == event->Text &&
-         known->timed_look == render_priv->look_generation))
+        now < 0 || now > INT32_MAX)
         return render_event(state, event, event_images);
+
+    // The stretch after the one known starts where that one ends.
+    const ASS_RenderPriv *known = event->render_priv;
+    long long from = LLONG_MIN;
+    if (known && known->stretch_text == event->Text &&
+        known->stretch_look == render_priv->look_generation &&
+        now >= known->stretch.from) {
+        if (now >= known->stretch.until)
+            from = known->stretch.until;
+        else if (known->stretch.moving)
+            return render_event(state, event, event_images);
+        else
+            from = known->stretch.from;
+    }
 
     const char *effect = event->Effect ? event->Effect : "";
     EventHashKey key = {
@@ -3115,6 +3147,8 @@ ass_render_event(RenderContext *state, ASS_Event *event,
         .margin_l = event->MarginL,
         .margin_r = event->MarginR,
         .margin_v = event->MarginV,
+        .duration = event->Duration,
+        .from = from,
         .effect = { effect, strlen(effect) },
         .text = { event->Text, strlen(event->Text) },
     };
@@ -3123,22 +3157,23 @@ ass_render_event(RenderContext *state, ASS_Event *event,
                                       &state->cache_client, &key, &c);
     if (!v)
         return render_event(state, event, event_images);
-    if (v->timed) {
-        if (!known)
-            known = event->render_priv = calloc(1, sizeof(ASS_RenderPriv));
-        if (known) {
-            known->timed_text = event->Text;
-            known->timed_look = render_priv->look_generation;
-        }
-        if (!c.rendered)
-            return render_event(state, event, event_images);
+    if (c.rendered) {
         if (!c.ok)
             return false;
-        *event_images = c.images;
+        know_stretch(state, event);
+        if (v->until == LLONG_MIN) {
+            *event_images = c.images;
+            return true;
+        }
+    } else if (!v->rendered) {
+        return false;
+    } else if (now >= v->until) {
+        // Kept for an earlier stretch of an event like this one, or not kept.
+        if (!render_event(state, event, event_images))
+            return false;
+        know_stretch(state, event);
         return true;
     }
-    if (!v->rendered)
-        return false;
 
     ASS_Image *head = NULL, **tail = &head;
     for (ASS_Image *img = v->imgs; img; img = img->next) {
@@ -3273,6 +3308,7 @@ static void update_look(ASS_Renderer *priv)
     look_append(priv, &track->LayoutResX, sizeof(track->LayoutResX));
     look_append(priv, &track->LayoutResY, sizeof(track->LayoutResY));
     look_append(priv, &track->parser_priv->feature_flags, sizeof(track->parser_priv->feature_flags));
+    look_append(priv, &track->parser_priv->edits, sizeof(track->parser_priv->edits));
     for (int i = 0; i < track->n_styles; i++)
         look_append_style(priv, track->styles + i);
 

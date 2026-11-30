@@ -119,6 +119,13 @@ int ass_alloc_style(ASS_Track *track)
     return sid;
 }
 
+static void unspan_events(ASS_Track *track, int first_eid)
+{
+    ASS_ParserPriv *priv = track->parser_priv;
+    if (priv && first_eid < priv->n_spanned)
+        priv->n_spanned = FFMAX(first_eid, 0);
+}
+
 /// \brief Allocate a new event struct
 /// \param track track
 /// \return event id or negative value on failure
@@ -139,7 +146,7 @@ int ass_alloc_event(ASS_Track *track)
 
     eid = track->n_events++;
     memset(track->events + eid, 0, sizeof(ASS_Event));
-    ass_track_events_modified(track, eid);
+    unspan_events(track, eid);
     return eid;
 }
 
@@ -152,14 +159,14 @@ void ass_free_event(ASS_Track *track, int eid)
     free(event->Text);
     free(event->render_priv);
     // What follows a freed event may be moved down over it.
-    ass_track_events_modified(track, eid);
+    unspan_events(track, eid);
 }
 
 void ass_track_events_modified(ASS_Track *track, int first_eid)
 {
-    ASS_ParserPriv *priv = track->parser_priv;
-    if (priv && first_eid < priv->n_spanned)
-        priv->n_spanned = FFMAX(first_eid, 0);
+    unspan_events(track, first_eid);
+    if (track->parser_priv)
+        track->parser_priv->edits++;
 }
 
 /**

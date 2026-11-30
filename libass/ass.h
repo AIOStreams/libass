@@ -785,10 +785,10 @@ void ass_flush_events(ASS_Track *track);
  * \param track track
  * \param first_eid the lowest id among the changed events
  *
- * ass_render_frame() keeps the times of the events it has seen. Events added,
- * freed or pruned through this API are followed without this call. It is for
- * clients that, against the note in ass_types.h, give an event already
- * rendered a new Start or Duration, or move events to other ids themselves.
+ * ass_render_frame() keeps what it learnt from the events it has seen. Events
+ * added, freed or pruned through this API are followed without this call. It
+ * is for clients that, against the note in ass_types.h, change an event
+ * already rendered, or move events to other ids themselves.
  * LIBASS_HAS_TRACK_EVENTS_MODIFIED says the function exists.
  */
 #define LIBASS_HAS_TRACK_EVENTS_MODIFIED 1
